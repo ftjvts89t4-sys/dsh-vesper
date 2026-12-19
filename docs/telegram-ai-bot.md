@@ -409,3 +409,19 @@ DeepSeek 原生 function calling 工具环（最多 2 轮工具 + 1 轮总结，
 }
 ```
 填好 shop_id + token 即自动出支付链接、自动查单、自动发码；不填则走手动确认（显示 receiver + 用户提交 txid + 管理员 `/okpay <ref> confirm`）。
+
+## 二十一、v16：OKPay 验真并接通 + 邀请机制收紧（利益优先 · 暗处风控）
+
+### 1) OKPay 是真的（已核对并填好配置）
+- 你开的商户在 **@OkayPayBot（Okpay💰，Telegram 认证组织 “Hold” 认证，官方频道 @okaypay）** 里；商户详情：对外名称 shop、App ID `48559`、状态正常、费率 0%。
+- 用商户 ID/密钥实测 `POST https://api.okaypay.me/shop/balance` → `status:success`，响应签名用 HMAC-SHA256 验证通过；`POST /shop/payLink` 返回真实付款链接 `https://t.me/OkayPayBot?start=shop_deposit--…`。
+- 已写入 `config.json → payments.okpay`：`shop_id=48559`、`token=<已填>`、`base_url=https://api.okaypay.me`、`prefix=/shop`、`coin=USDT`、`cny_per_usdt=7.2`。
+- 实测 `/buy → OKPay → 10 元`：订单 `VP-D5363CFF`，应付 **1.39 USDT**，出现「💳 去 OKPay 支付 1.39 USDT」按钮；支付后每轮自动 `/shop/checkDeposit` 查单，到账自动发充值码 → `/redeem` 入账。
+- ⚠️ 密钥不要外发；如泄露在 @OkayPayBot 商户菜单点「*️⃣ 刷新密钥」后更新 config。
+
+### 2) 邀请机制收紧（利益优先、表面友好、暗处风控）
+- 奖励改为 **pending（冷静期 4 小时）**：被邀请人首次对话只登记，4 小时后若被邀请人仍未封禁且真实用量 ≥800 token/≥1 次调用才发奖，否则静默 `held`（不扣用户余额、不发通知）。
+- 邀请人必须自己至少完成 1 次真实对话（`inviter_min_calls=1`）；10 分钟内 ≥3 条邀请触发静默 `held`（`rapid_threshold=3`）。
+- 每日上限 10 人、终身 100 万 token、阶梯奖励（10/20/30/50/70/100 人）仅在真发奖时计次。
+- 奖励额度：邀请 3 万 token/人、每日免费 3 万 token（降本）。
+- 用户侧文案只说「好友开始使用后奖励自动到账」，不暴露阈值与 held 逻辑。

@@ -123,6 +123,10 @@ def init_db():
             CREATE TABLE IF NOT EXISTS invite_milestones(
                 uid INTEGER, milestone INTEGER, at TEXT, PRIMARY KEY(uid, milestone)
             );
+            CREATE TABLE IF NOT EXISTS invite_rewards(
+                id INTEGER PRIMARY KEY AUTOINCREMENT, inviter INTEGER, invitee INTEGER, tokens INTEGER,
+                status TEXT, due_ts REAL, created_at TEXT, note TEXT
+            );
             CREATE TABLE IF NOT EXISTS files(
                 id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER, kind TEXT, name TEXT,
                 file_id TEXT, prompt TEXT, at TEXT
@@ -1563,58 +1567,103 @@ def handle_start(msg, uid, uname, fname, param):
     send(uid, panel_text(get_user(uid)), kb_main(uid))
 
 
+def _credit_inviter(inviter_uid, tokens, invitee_uid=None):
+    inviter = get_user(inviter_uid)
+    if not inviter or inviter.get("banned"):
+        return False
+    cfg = CFG.get("invite") or {}
+    inv_cap = int(cfg.get("daily_cap", 10))
+    with db() as c:
+        today_n = c.execute("SELECT COUNT(*) n FROM invites WHERE inviter=? AND at>=?", (inviter_uid, today_str())).fetchone()["n"]
+    if today_n >= inv_cap:
+        return False
+    inv_life = int(cfg.get("lifetime_cap", 1000000))
+    if int(inviter.get("free_total") or 0) + int(tokens) > inv_life:
+        return False
+    with DB_LOCK, db() as c:
+        c.execute("INSERT INTO invites(inviter,invitee,at) VALUES(?,?,?)", (inviter_uid, invitee_uid, datetime.now().isoformat()))
+        c.commit()
+    add_balance(inviter_uid, tokens)
+    new_cnt = (inviter.get("invite_count") or 0) + 1
+    update_user(inviter_uid, invite_count=new_cnt, free_total=int(inviter.get("free_total") or 0) + int(tokens))
+    for ms in (cfg.get("milestones") or []):
+        if new_cnt >= int(ms.get("count", 0)):
+            mkey = int(ms["count"])
+            with DB_LOCK, db() as c:
+                row = c.execute("SELECT 1 FROM invite_milestones WHERE uid=? AND milestone=?", (inviter_uid, mkey)).fetchone()
+                if row:
+                    continue
+                c.execute("INSERT INTO invite_milestones(uid,milestone,at) VALUES(?,?,?)", (inviter_uid, mkey, datetime.now().isoformat()))
+                c.commit()
+            bonus = int(ms.get("bonus", 0))
+            if bonus > 0:
+                add_balance(inviter_uid, bonus)
+                try:
+                    send(inviter_uid, f"🎉 邀请达成 {mkey} 人，阶梯奖励 {fmt_tokens(bonus)} token 已到账！")
+                except Exception:  # noqa: BLE001
+                    pass
+    try:
+        send(inviter_uid, f"🎁 邀请奖励到账：+{fmt_tokens(tokens)} token（已累计邀请 {new_cnt} 人）")
+    except Exception:  # noqa: BLE001
+        pass
+    return True
+
+
 def credit_invite_on_first_chat(uid):
-    """有效邀请：被邀请人完成首次真实对话后给邀请人发放奖励（只发一次）。"""
+    """邀请登记（隐蔽风控）：满足条件先记 pending，经过冷静期且被邀请人活跃后才真正发奖。"""
     u = get_user(uid)
     if not u or u.get("invited_by") in (None, 0) or u.get("invite_credited"):
         return
     update_user(uid, invite_credited=1)
     inviter = get_user(u["invited_by"])
-    inv_cap = int((CFG.get("invite") or {}).get("daily_cap", 20))
-    if inviter and not inviter.get("banned"):
-        if not is_member(inviter["uid"]) or not is_member(uid):
-            try: send(inviter["uid"], "⚠️ 邀请奖励需邀请人与被邀请人都加入官方频道后才发放。")
-            except Exception: pass
-            return
-        inv_life = int((CFG.get("invite") or {}).get("lifetime_cap", 1000000))
-        if int(inviter.get("free_total") or 0) + int(CFG["invite_reward_tokens"]) > inv_life:
-            try: send(inviter["uid"], "⚠️ 你的免费/邀请奖励总额已达上限。")
-            except Exception: pass
-            return
-        with db() as c:
-            today_n = c.execute("SELECT COUNT(*) n FROM invites WHERE inviter=? AND at>=?", (inviter["uid"], today_str())).fetchone()["n"]
-        if today_n >= inv_cap:
-            try: send(inviter["uid"], "⚠️ 今日有效邀请奖励已达上限，明天继续。")
-            except Exception: pass
-            return
-        with DB_LOCK, db() as c:
-            c.execute("INSERT INTO invites(inviter,invitee,at) VALUES(?,?,?)", (inviter["uid"], uid, datetime.now().isoformat()))
-            c.commit()
-        add_balance(inviter["uid"], CFG["invite_reward_tokens"])
-        new_cnt = (inviter.get("invite_count") or 0) + 1
-        update_user(inviter["uid"], invite_count=new_cnt,
-                    free_total=int(inviter.get("free_total") or 0) + int(CFG["invite_reward_tokens"]))
-        # 阶梯邀请奖励（对标 X.AI：10/20/30/50/70/100 额外奖励）
-        for ms in (CFG.get("invite") or {}).get("milestones") or []:
-            if new_cnt >= int(ms.get("count", 0)):
-                mkey = int(ms["count"])
-                with DB_LOCK, db() as c:
-                    row = c.execute("SELECT 1 FROM invite_milestones WHERE uid=? AND milestone=?", (inviter["uid"], mkey)).fetchone()
-                    if row:
-                        continue
-                    c.execute("INSERT INTO invite_milestones(uid,milestone,at) VALUES(?,?,?)", (inviter["uid"], mkey, datetime.now().isoformat()))
-                    c.commit()
-                bonus = int(ms.get("bonus", 0))
-                if bonus > 0:
-                    add_balance(inviter["uid"], bonus)
-                    try:
-                        send(inviter["uid"], f"🎉 邀请达成 {mkey} 人，阶梯奖励 {fmt_tokens(bonus)} token 已到账！")
-                    except Exception:  # noqa: BLE001
-                        pass
+    if not inviter or inviter.get("banned") or inviter["uid"] == uid:
+        return
+    if not is_member(inviter["uid"]) or not is_member(uid):
+        return
+    cfg = CFG.get("invite") or {}
+    reward = int(cfg.get("reward_tokens", CFG.get("invite_reward_tokens", 30000)))
+    now = time.time()
+    win_start = (datetime.now() - timedelta(minutes=int(cfg.get("rapid_window_minutes", 10)))).isoformat()
+    with db() as c:
+        recent = c.execute("SELECT COUNT(*) n FROM invite_rewards WHERE inviter=? AND created_at>=?", (inviter["uid"], win_start)).fetchone()["n"]
+        dup = c.execute("SELECT 1 FROM invite_rewards WHERE inviter=? AND invitee=?", (inviter["uid"], uid)).fetchone()
+        inv_calls = c.execute("SELECT COUNT(*) n FROM logs WHERE uid=?", (inviter["uid"],)).fetchone()["n"]
+    if dup:
+        return
+    suspicious = (recent >= int(cfg.get("rapid_threshold", 3))) or (inv_calls < int(cfg.get("inviter_min_calls", 1)))
+    due = now + int(cfg.get("maturity_hours", 4)) * 3600
+    status = "held" if suspicious else "pending"
+    with DB_LOCK, db() as c:
+        c.execute("INSERT INTO invite_rewards(inviter,invitee,tokens,status,due_ts,created_at,note) VALUES(?,?,?,?,?,?,?)",
+                  (inviter["uid"], uid, reward, status, due, datetime.now().isoformat(), "suspicious" if suspicious else ""))
+        c.commit()
+    if status == "pending":
         try:
-            send(inviter["uid"], f"🎉 你的邀请好友已开始使用，奖励 {fmt_tokens(CFG['invite_reward_tokens'])} token 已到账！")
+            send(inviter["uid"], "🎉 你邀请的好友已开始使用 Vesper，活跃奖励将自动到账。")
         except Exception:  # noqa: BLE001
             pass
+
+
+def process_invite_rewards():
+    cfg = CFG.get("invite") or {}
+    now = time.time()
+    try:
+        with db() as c:
+            rows = [dict(r) for r in c.execute("SELECT * FROM invite_rewards WHERE status='pending' AND due_ts<=?", (now,)).fetchall()]
+        for r in rows:
+            inviter = get_user(r["inviter"]); invitee = get_user(r["invitee"])
+            status = "held"
+            if inviter and invitee and not inviter.get("banned") and not invitee.get("banned"):
+                with db() as c:
+                    act = c.execute("SELECT COUNT(*) n, COALESCE(SUM(total),0) t FROM logs WHERE uid=? AND at>=?", (r["invitee"], r["created_at"])).fetchone()
+                if act["n"] >= int(cfg.get("min_calls", 1)) and act["t"] >= int(cfg.get("min_tokens", 800)):
+                    if _credit_inviter(inviter["uid"], r["tokens"], invitee["uid"]):
+                        status = "paid"
+            with DB_LOCK, db() as c:
+                c.execute("UPDATE invite_rewards SET status=? WHERE id=?", (status, r["id"]))
+                c.commit()
+    except Exception as e:  # noqa: BLE001
+        print("invite process err", e, flush=True)
 
 
 def handle_daily(uid, chat_id):
@@ -2651,7 +2700,7 @@ def handle_update(upd):
         if cmd == "/invite":
             link = f"https://t.me/{CFG.get('bot_username', 'vesper_pojia_bot')}?start=inv_{uid}"
             u = get_user(uid)
-            send(chat["id"], f"🎁 邀请好友：好友开始对话后你才获得 {fmt_tokens(CFG['invite_reward_tokens'])} token（有效邀请，不封顶），已邀请 {u.get('invite_count') or 0} 人。\n你的专属链接：\n{link}")
+            send(chat["id"], f"🎁 邀请好友：好友加入并开始使用后，奖励自动到账（已邀请 {u.get('invite_count') or 0} 人）。\n你的专属链接：\n{link}")
             return
         if cmd == "/redeem":
             if not rest.strip():
@@ -2866,6 +2915,7 @@ def main():
             handle_reminders()
             expire_orders()
             poll_okpay_orders()
+            process_invite_rewards()
             res = call("getUpdates", {"offset": offset, "timeout": 25}, timeout=40)
             for upd in res.get("result", []):
                 offset = upd["update_id"] + 1
