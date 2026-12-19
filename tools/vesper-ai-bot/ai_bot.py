@@ -1959,13 +1959,14 @@ def handle_redeem(uid, chat_id, code_text):
             send(chat_id, "❌ 该卡密已被使用。")
             return True
         first = not bool((c.execute("SELECT paid_user FROM users WHERE uid=?", (uid,)).fetchone() or {"paid_user": 0})["paid_user"])
-        bonus = int(row["tokens"] * 0.2) if first else 0
+        ft = CFG.get("first_topup") or {}
+        bonus = min(int(row["tokens"] * float(ft.get("pct", 20)) / 100.0), int(ft.get("cap_tokens", 5000000))) if first else 0
         c.execute("UPDATE codes SET used_by=?, used_at=? WHERE code=?", (uid, datetime.now().isoformat(), code))
         c.execute("UPDATE users SET balance=balance+?, paid_user=1 WHERE uid=?", (row["tokens"] + bonus, uid))
         c.commit()
     msg = f"✅ 兑换成功，已到账 {fmt_tokens(row['tokens'])} token！"
     if bonus:
-        msg += f"\n🎉 首充加赠 20%：+{fmt_tokens(bonus)} token"
+        msg += f"\n🎉 首充加赠 {int((CFG.get('first_topup') or {}).get('pct', 20))}%：+{fmt_tokens(bonus)} token"
     msg += f"\n当前余额：{fmt_tokens(get_user(uid)['balance'])} token"
     send(chat_id, msg)
     return True
@@ -2212,6 +2213,9 @@ def handle_chat(msg, uid, chat_id, text, media=None):
             used_sub = int(uu_now.get("sub_used") or 0) if uu_now.get("sub_date") == today_str() else 0
             update_user(uid, sub_date=today_str(), sub_used=used_sub + covered)
     charge = max(0, cost - covered)
+    _bal_now = int((get_user(uid) or {}).get("balance") or 0)
+    if charge > _bal_now:
+        charge = max(0, _bal_now)
     with DB_LOCK, db() as c:
         c.execute("UPDATE users SET balance=balance-? WHERE uid=?", (charge, uid))
         c.execute(
