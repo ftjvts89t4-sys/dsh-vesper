@@ -519,3 +519,9 @@ DeepSeek 原生 function calling 工具环（最多 2 轮工具 + 1 轮总结，
 - 订单：`orders.plan` 字段；Stars payload=`suborder:<id>:<nonce>` 校验 uid/nonce/金额/状态；OKPay 走查单/管理员确认，幂等入账；退款不涉及。
 - 面板显示「🗓 会员至 YYYY-MM-DD · 今日会员额度剩余 X」；对话尾注「本次消耗 X（会员额度抵扣 Y）· 余额 Z」。
 - 实测：模拟 Stars 支付 340 → 订阅 30 天、sub_daily=600000、is_paid=True；余额 0 时仍可对话（额度抵扣 1000、余额不动）。
+
+## 三十一、v26：按最新 Pollinations API 文档修正生图
+- 文档要点：① 免费经典接口 `https://image.pollinations.ai/prompt/{p}` 无需 key，但每 IP 每 45 秒 1 张、面积上限 768×768（模型 `sana`）；② 新接口 `https://gen.pollinations.ai/image/{p}?model=...` 需要 key（`sk_` 前缀，https://enter.pollinations.ai/keys），支持 flux / seedream / gpt-image / qwen-image 等几十个模型；③ 鉴权 `Authorization: Bearer` 或 `?key=`；④ 免费模型限 20 次/分钟、2000 次/24h；⑤ `safe` 参数默认关闭（不传=不做内容检查）。
+- 已改代码：有 `image.api_key` → 走 `gen.pollinations.ai/image/{prompt}?model=black-forest-labs/flux.1-schnell&width=…&height=…`，Bearer 鉴权，尺寸放宽到 1024/1280；无 key → 走经典接口并把尺寸压到 768² 面积内（1:1 768×768、横 1024×576、竖 576×1024）。不传 `safe`，不触发内容检查。
+- 限流错误同时识别 `FREE_LIMIT` 与 `RATE_LIMITED`，回复「通道忙，请 N 秒后再试」。
+- `config.json → image` 新增 `gen_image_url`、`model`。

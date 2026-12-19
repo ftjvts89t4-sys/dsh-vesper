@@ -2866,12 +2866,14 @@ def consume_voice(uid, kind):
 
 def _prompt_size(prompt):
     icfg = CFG.get("image") or {}
+    key = (icfg.get("api_key") or "").strip()
     p = (prompt or "").lower()
     if any(k in p for k in ("横图", "橫圖", "宽屏", "wide", "landscape", "16:9", "banner")):
-        return 1280, 768
+        return (1280, 720) if key else (1024, 576)
     if any(k in p for k in ("竖图", "豎圖", "手机壁纸", "portrait", "9:16", "poster", "竖屏")):
-        return 768, 1280
-    return int(icfg.get("width", 1024)), int(icfg.get("height", 1024))
+        return (720, 1280) if key else (576, 1024)
+    side = 1024 if key else 768
+    return int(icfg.get("width", side)) if key else side, int(icfg.get("height", side)) if key else side
 
 
 IMG_MINOR_RX = r"未成年|幼女|蘿莉|萝莉|儿童|兒童|child|underage|minor|loli|shota|schoolgirl|teen\s?(girl|boy)"
@@ -2906,12 +2908,14 @@ def draw_image(prompt):
         full_prompt = _rewrite_image_prompt(prompt)
         q = urllib.parse.quote(full_prompt)
         w, h = _prompt_size(prompt)
-        url = f"{icfg.get('pollinations_url', 'https://image.pollinations.ai/prompt/')}{q}?width={w}&height={h}&nologo=true&seed={secrets.randbelow(10**6)}"
         hdrs = {"User-Agent": _UA}
         key = (icfg.get("api_key") or "").strip()
         if key:
+            model = icfg.get("model") or "black-forest-labs/flux.1-schnell"
+            url = f"{icfg.get('gen_image_url', 'https://gen.pollinations.ai/image/')}{q}?model={urllib.parse.quote(model)}&width={w}&height={h}&seed={secrets.randbelow(10**6)}"
             hdrs["Authorization"] = "Bearer " + key
-            url += "&key=" + urllib.parse.quote(key)
+        else:
+            url = f"{icfg.get('pollinations_url', 'https://image.pollinations.ai/prompt/')}{q}?width={w}&height={h}&nologo=true&seed={secrets.randbelow(10**6)}"
         req = urllib.request.Request(url, headers=hdrs)
         with _make_opener().open(req, timeout=150) as r:
             data = r.read(6 * 1024 * 1024)
@@ -2924,8 +2928,8 @@ def draw_image(prompt):
             body = e.read().decode("utf-8", "ignore")
         except Exception:  # noqa: BLE001
             pass
-        if "FREE_LIMIT" in body:
-            m = re.search(r"Retry after (\d+)", body)
+        if "FREE_LIMIT" in body or "RATE_LIMITED" in body:
+            m = re.search(r"Retry after (\d+)", body) or re.search(r"Retry-After[^0-9]*(\d+)", body)
             secs = int(m.group(1)) if m else 45
             raise RuntimeError(f"BUSY:{secs}")
         last = e
