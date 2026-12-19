@@ -2680,6 +2680,9 @@ def handle_admin(msg, uid, chat_id, text):
             try: send(o["uid"], f"❌ 订单 {o['ref']} 未通过确认，如已付款请联系管理员。")
             except Exception: pass
         return True
+    if cmd == "/ops":
+        send(chat_id, ops_report())
+        return True
     if cmd == "/keystats":
         send(chat_id, key_stats_text())
         return True
@@ -3281,6 +3284,52 @@ def _agnes_call(path, body=None, timeout=90, method=None, kind="api"):
             last = (0, str(e)[:160])
             continue
     raise RuntimeError("agnes_busy " + str(last)[:160])
+
+
+def ops_report():
+    """运营观察 + 资金协调自检。"""
+    now = time.time(); today = today_str(); lines = []
+    with db() as c:
+        rev_all = c.execute("SELECT COALESCE(SUM(amount_cny),0) v FROM orders WHERE status='paid'").fetchone()["v"]
+        rev_today = c.execute("SELECT COALESCE(SUM(amount_cny),0) v FROM orders WHERE status='paid' AND paid_at LIKE ?", (today + "%",)).fetchone()["v"]
+        by_prov = c.execute("SELECT provider, COUNT(*) n, COALESCE(SUM(amount_cny),0) v FROM orders WHERE status='paid' GROUP BY provider").fetchall()
+        status_cnt = {r["status"]: r["n"] for r in c.execute("SELECT status, COUNT(*) n FROM orders GROUP BY status").fetchall()}
+        users = c.execute("SELECT COUNT(*) n, COALESCE(SUM(balance),0) bal, SUM(paid_user) paid, SUM(CASE WHEN sub_until>? THEN 1 ELSE 0 END) sub, SUM(CASE WHEN balance<0 THEN 1 ELSE 0 END) neg FROM users", (now,)).fetchone()
+        users_today = c.execute("SELECT COUNT(*) n FROM users WHERE created_at LIKE ?", (today + "%",)).fetchone()["n"]
+        codes = c.execute("SELECT COUNT(*) n, COALESCE(SUM(CASE WHEN used_by IS NULL AND expires_at>? THEN 1 ELSE 0 END),0) act, COALESCE(SUM(CASE WHEN used_by IS NULL AND expires_at>? THEN tokens ELSE 0 END),0) act_tok FROM codes", (now, now)).fetchone()
+        inv = c.execute("SELECT COALESCE(SUM(tokens),0) v FROM invite_rewards WHERE status='paid'").fetchone()["v"]
+        inv_pend = c.execute("SELECT COUNT(*) n FROM invite_rewards WHERE status='pending'").fetchone()["n"]
+        logs = c.execute("SELECT COUNT(*) n, COALESCE(SUM(total),0) t FROM logs WHERE at>=?", (today,)).fetchone()
+        orders_today = c.execute("SELECT COUNT(*) n FROM orders WHERE created_at LIKE ?", (today + "%",)).fetchone()["n"]
+        # 协调自检
+        missing_code = c.execute("SELECT COUNT(*) n FROM orders o WHERE o.status='paid' AND o.plan IS NULL AND o.provider!='stars' AND NOT EXISTS(SELECT 1 FROM codes cd WHERE cd.note=o.ref)").fetchone()["n"]
+        paid_no_flag = c.execute("SELECT COUNT(*) n FROM orders o JOIN users u ON u.uid=o.uid WHERE o.status='paid' AND o.plan IS NULL AND COALESCE(u.paid_user,0)=0").fetchone()["n"]
+        dup_txid = c.execute("SELECT COUNT(*) n FROM (SELECT txid FROM orders WHERE status='paid' AND txid IS NOT NULL GROUP BY txid HAVING COUNT(*)>1)").fetchone()["n"]
+        flagged = status_cnt.get("flagged", 0)
+        kst = c.execute("SELECT COALESCE(SUM(calls),0) c, COALESCE(SUM(oks),0) ok, COALESCE(SUM(fails),0) f FROM key_stats").fetchone()
+        keys_n = len(_agnes_keys())
+    lines.append(f"📊 运营观察（{today}）")
+    lines.append(f"💰 收入：今日 ¥{rev_today} ｜ 累计 ¥{rev_all}")
+    if by_prov:
+        lines.append("   渠道：" + " / ".join(f"{r['provider']} {r['n']}单 ¥{r['v']}" for r in by_prov))
+    lines.append(f"🧾 订单：今日下单 {orders_today}｜待付 {status_cnt.get('pending',0) + status_cnt.get('review',0)}｜已付 {status_cnt.get('paid',0)}｜过期 {status_cnt.get('expired',0)}｜异常标记 {flagged}")
+    lines.append(f"👥 用户 {users['n']}（今日 +{users_today}）｜付费 {users['paid'] or 0}｜会员有效 {users['sub'] or 0}")
+    lines.append(f"💳 资金协调：用户余额合计 {fmt_tokens(users['bal'] or 0)}｜未兑换有效码 {codes['act']} 张（{fmt_tokens(codes['act_tok'] or 0)}）｜已发邀请奖励 {fmt_tokens(inv)}（待审 {inv_pend}）")
+    lines.append(f"📈 今日调用 {logs['n']} 次｜消耗 {fmt_tokens(logs['t'])} token")
+    lines.append(f"🔑 Agnes：key {keys_n} 个｜调用 {kst['c']} 成功 {kst['ok']} 失败 {kst['f']}")
+    warns = []
+    if missing_code:
+        warns.append(f"已付非 Stars 订单缺充值码 {missing_code} 单")
+    if paid_no_flag:
+        warns.append(f"已付充值但未标记付费用户 {paid_no_flag} 单")
+    if dup_txid:
+        warns.append(f"重复 txid {dup_txid} 组")
+    if users["neg"]:
+        warns.append(f"负余额用户 {users['neg']} 个")
+    if flagged:
+        warns.append(f" flagged 订单 {flagged} 单（需人工核对）")
+    lines.append("✅ 自检：无异常" if not warns else "⚠️ 需处理：" + "；".join(warns))
+    return "\n".join(lines)
 
 
 def key_stats_text():
