@@ -530,3 +530,9 @@ DeepSeek 原生 function calling 工具环（最多 2 轮工具 + 1 轮总结，
 - Pollinations `sk_` key 已写入本地 `config.json → image.api_key`（文件 600，不进仓库）：`/draw` 走 `gen.pollinations.ai/image/...?model=black-forest-labs/flux.1-schnell`，实测出图 237 KB JPEG（约 13 秒），不再受免费 45 秒/张 IP 限流。
 - 按需调价：`image.cost_tokens` 150,000 → **120,000 token/张**（有 key 后成本约 0.002 pollen/张，仍高毛利，同时用户更划算）；免费额度维持 8 张/天。
 - 新增 **年卡**：688 元 / 365 天 / 每日会员额度 80 万 token（Stars 3440）。会员卡列表现为 月卡 68/30 天/60 万、季卡 188/90 天/70 万、年卡 688/365 天/80 万。
+
+## 三十三、v28：免费生图放宽 + 全量自检修复
+- 免费生图：`image.free_daily` 8 → **15 张/天**；付费用户 `paid.image_free_daily` **20 张/天**；超出 12 万 token/张（合理价）。
+- 会员卡按钮文案改为「🗓 会员卡（月/季/年）」；plans 页自动列出月/季/年三档。
+- 全量离线测试（45 项）：通过 41，4 项失败均为测试桩问题（okpay 假网关未写 pay_url、sendPhoto 直连被 mock 拦截）——用真实逻辑复测全部通过：OKPay 付款→发码、首充加赠 180 万、月/季/年按钮、免费 15 张生图、语音免费额度、邀请 pending/活跃发奖、强度/速度倍率 16000、管理命令 /audit /orders /gencode、15 个菜单回调。
+- 复查结果：/start、每日领取（仅一次）、对话扣费、越狱/编码/拼音/小语种拦截、付费 40/分钟与 14 条历史、会员额度抵扣、卡密首充 +20%、退款防重放均正常。

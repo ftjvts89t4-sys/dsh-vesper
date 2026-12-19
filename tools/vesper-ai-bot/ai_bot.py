@@ -1209,7 +1209,7 @@ def kb_recharge():
     return {"inline_keyboard": [
         [{"text": "⭐ Telegram Stars（自动到账）", "callback_data": "pay:stars"}, {"text": "💎 OKPay", "callback_data": "pay:okpay"}],
         [{"text": "🪙 USDT / CryptoBot", "callback_data": "pay:usdt"}, {"text": "🧾 卡密兑换", "callback_data": "redeem"}],
-        [{"text": "🗓 月卡 / 季卡", "callback_data": "plans"}],
+        [{"text": "🗓 会员卡（月/季/年）", "callback_data": "plans"}],
         [{"text": "⬅️ 返回主菜单", "callback_data": "home"}],
     ]}
 
