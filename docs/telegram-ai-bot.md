@@ -509,3 +509,13 @@ DeepSeek 原生 function calling 工具环（最多 2 轮工具 + 1 轮总结，
 - `config.json → image.api_key`：填 Pollinations API key 后，`/draw` 自动带 `Authorization: Bearer <key>` + `&key=` 参数，解除每 45 秒 1 张的 IP 限流（文档：https://enter.pollinations.ai/?ref=image）。
 - 竞品对标（2026 行情）：Telegram AI 托管类 $15–30/月（如 MyOpenClaw $30/月不限量）、自建 DeepSeek 类 ~$2/月按量（MavKa）、X.AI 破甲 bot 每日签到 750–1000 万、邀请 350–500 万（其 token 是虚高计价）。
 - 我们的定位：按量 token 包（10 元 150 万 … 588 元 1.15 亿）+ 首充 20% 加赠 + 付费用户不限量、40 条/分钟、14 条历史、生图 12/天、转写 5/天、朗读 4/天；免费层 3 万/日 + 生图 8 张/日做引流。
+
+## 三十、v25：月卡 / 季卡（订阅会员）
+- 套餐（`config.json → subscriptions`）：
+  - 月卡：68 元 / 30 天 / 每日会员额度 60 万 token（Stars 340）
+  - 季卡：188 元 / 90 天 / 每日会员额度 70 万 token（Stars 940）
+- 入口：💳 充值余额 →「🗓 月卡 / 季卡」→ 选套餐 → ⭐ Stars 或 💎 OKPay（真实 OKPay payLink / 手动回退）。
+- 权益：开通即享付费用户全部权益（不限用量、40 条/分钟、14 条历史、生图 12/张天、转写 5/天、朗读 4/天、全模型 + strong 破甲）；每日会员额度内不扣余额（超出的部分走余额）；到期自动恢复普通用户。
+- 订单：`orders.plan` 字段；Stars payload=`suborder:<id>:<nonce>` 校验 uid/nonce/金额/状态；OKPay 走查单/管理员确认，幂等入账；退款不涉及。
+- 面板显示「🗓 会员至 YYYY-MM-DD · 今日会员额度剩余 X」；对话尾注「本次消耗 X（会员额度抵扣 Y）· 余额 Z」。
+- 实测：模拟 Stars 支付 340 → 订阅 30 天、sub_daily=600000、is_paid=True；余额 0 时仍可对话（额度抵扣 1000、余额不动）。

@@ -145,7 +145,7 @@ def init_db():
             """
         )
         _ensure_cols(c, "codes", {"expires_at": "REAL", "note": "TEXT"})
-        _ensure_cols(c, "orders", {"pay_url": "TEXT", "provider_order": "TEXT", "pay_amount": "TEXT"})
+        _ensure_cols(c, "orders", {"pay_url": "TEXT", "provider_order": "TEXT", "pay_amount": "TEXT", "plan": "TEXT"})
         _ensure_cols(c, "users", {
             "banned": "INTEGER DEFAULT 0",
             "muted_until": "REAL DEFAULT 0",
@@ -163,6 +163,10 @@ def init_db():
             "lang": "TEXT",
             "draw_date": "TEXT",
             "draw_used": "INTEGER DEFAULT 0",
+            "sub_until": "REAL DEFAULT 0",
+            "sub_daily": "INTEGER DEFAULT 0",
+            "sub_date": "TEXT",
+            "sub_used": "INTEGER DEFAULT 0",
             "asr_date": "TEXT",
             "asr_used": "INTEGER DEFAULT 0",
             "tts_date": "TEXT",
@@ -247,6 +251,66 @@ def rev_count(uid, hours=24):
 
 def is_admin(uid):
     return uid in (CFG.get("admin_ids") or [])
+
+
+def is_paid_user(u):
+    if not u:
+        return False
+    try:
+        return bool(u.get("paid_user")) or float(u.get("sub_until") or 0) > time.time()
+    except Exception:  # noqa: BLE001
+        return bool(u.get("paid_user"))
+
+
+def sub_remaining(u):
+    if not u:
+        return 0
+    try:
+        if float(u.get("sub_until") or 0) <= time.time():
+            return 0
+        daily = int(u.get("sub_daily") or 0)
+        used = int(u.get("sub_used") or 0) if u.get("sub_date") == today_str() else 0
+        return max(0, daily - used)
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def activate_subscription(order):
+    plans = CFG.get("subscriptions") or {}
+    pid = order.get("plan")
+    plan = plans.get(pid) if pid else None
+    if not plan:
+        return
+    u = get_user(order["uid"]) or {}
+    base = max(time.time(), float(u.get("sub_until") or 0))
+    until = base + int(plan.get("days", 30)) * 86400
+    update_user(order["uid"], sub_until=until, sub_daily=int(plan.get("daily_tokens", 600000)))
+    try:
+        send(order["uid"], f"✅ {plan.get('name', pid)} 已开通！\n有效期至 {datetime.fromtimestamp(until).strftime('%Y-%m-%d %H:%M')}\n每日会员额度 {fmt_tokens(plan.get('daily_tokens', 0))} token（每日 0 点重置），超出后走余额。")
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def create_sub_order(uid, provider, pid):
+    plans = CFG.get("subscriptions") or {}
+    plan = plans.get(pid)
+    if not plan:
+        return None, "无效套餐"
+    with db() as c:
+        pend = c.execute("SELECT COUNT(*) n FROM orders WHERE uid=? AND status IN ('pending','review')", (uid,)).fetchone()["n"]
+        hour = c.execute("SELECT COUNT(*) n FROM orders WHERE uid=? AND created_at>=?", (uid, (datetime.now() - timedelta(hours=1)).isoformat())).fetchone()["n"]
+    if pend >= 3:
+        return None, "你有未完成的订单，请先完成或等待过期。"
+    if hour >= 10:
+        return None, "下单太频繁，请稍后再试。"
+    ref = new_ref(); nonce = secrets.token_hex(6)
+    with DB_LOCK, db() as c:
+        cur = c.execute("INSERT INTO orders(uid,provider,tier,amount_cny,tokens,ref,status,nonce,created_at,expires_at,plan) VALUES(?,?,?,?,?,?,'pending',?,?,?,?)",
+                        (uid, provider, -1, int(plan.get("price", 0)), 0, ref, nonce, datetime.now().isoformat(), time.time() + 1800, pid))
+        c.commit()
+        oid = cur.lastrowid
+    log_order_event(oid, "sub_created", f"{provider} plan={pid} cny={plan.get('price')}")
+    return dict(id=oid, uid=uid, provider=provider, tier=-1, amount_cny=int(plan.get("price", 0)), tokens=0, ref=ref, nonce=nonce, plan=pid), None
 
 
 # ================================================================ Telegram API
@@ -588,7 +652,7 @@ def rate_ok(uid):
     rl = CFG.get("rate_limit") or {}
     limit = int(rl.get("per_minute", 15))
     try:
-        if (get_user(uid) or {}).get("paid_user"):
+        if is_paid_user(get_user(uid) or {}):
             limit = int((CFG.get("paid") or {}).get("rate_per_minute", 40))
     except Exception:  # noqa: BLE001
         pass
@@ -847,6 +911,9 @@ def mark_order_paid(oid, txid=None, auto_code=True):
     if not changed:
         return False, order
     log_order_event(oid, "paid", f"amount_cny={order.get('amount_cny')} ok")
+    if order.get("plan"):
+        activate_subscription(order)
+        return True, order
     if order["provider"] == "stars":
         add_balance(order["uid"], order["tokens"])
         return True, order
@@ -1142,6 +1209,7 @@ def kb_recharge():
     return {"inline_keyboard": [
         [{"text": "⭐ Telegram Stars（自动到账）", "callback_data": "pay:stars"}, {"text": "💎 OKPay", "callback_data": "pay:okpay"}],
         [{"text": "🪙 USDT / CryptoBot", "callback_data": "pay:usdt"}, {"text": "🧾 卡密兑换", "callback_data": "redeem"}],
+        [{"text": "🗓 月卡 / 季卡", "callback_data": "plans"}],
         [{"text": "⬅️ 返回主菜单", "callback_data": "home"}],
     ]}
 
@@ -1255,8 +1323,11 @@ def panel_text(u):
     slot = "A" if int(u.get("slot") or 0) == 0 else "B"
     uid = u.get("uid") or 0
     c = CFG.get("contact") or {}
+    sub_line = ""
+    if float(u.get("sub_until") or 0) > time.time():
+        sub_line = f"🗓 会员至 {datetime.fromtimestamp(float(u['sub_until'])).strftime('%Y-%m-%d')} · 今日会员额度剩余 {fmt_tokens(sub_remaining(u))}\n"
     return (
-        tr(uid, "title") + ("  💎 已付费 · 不限量" if u.get("paid_user") else "") + "\n"
+        tr(uid, "title") + ("  💎 已付费 · 不限量" if is_paid_user(u) else "") + "\n" + sub_line
         + tr(uid, "mline", m=(u.get('model') or CFG['relay']['default_model']), s=speed, mo=mode,
             lv=(u.get('level') or CFG.get('default_level', 'standard')), sl=slot) + "\n"
         + tr(uid, "balance") + f"{fmt_tokens(u['balance'])} token（{tr(uid, 'used')} {fmt_tokens(u.get('used_today', 0))} · {u.get('used_calls_today', 0)}）\n"
@@ -1825,7 +1896,7 @@ def handle_chat(msg, uid, chat_id, text, media=None):
     if not is_admin(uid):
         LAST_MSGS[uid].append(text)
 
-    if (u.get("balance") or 0) <= 0:
+    if (u.get("balance") or 0) <= 0 and sub_remaining(u) <= 0 and not is_admin(uid):
         send(chat_id, "🔋 余额不足。发送 /start 点击「充值余额」或领取每日免费额度。")
         return
     # 重复刷屏
@@ -1841,7 +1912,7 @@ def handle_chat(msg, uid, chat_id, text, media=None):
     q.append((now_ts, text))
     # 预算上限：付费用户「充多少用多少」不设上限；只有白嫖（未付费）用户受限
     if restricted or not is_admin(uid):
-        if not u.get("paid_user"):
+        if not is_paid_user(u):
             fcfg = CFG.get("free") or {}
             cap = int(fcfg.get("daily_use_cap", 300000))
             if (u.get("used_today_date") == today_str()) and int(u.get("used_today") or 0) >= cap:
@@ -1849,14 +1920,14 @@ def handle_chat(msg, uid, chat_id, text, media=None):
                 return
             gcap = int(fcfg.get("global_free_daily_cap", 20000000))
             with db() as c:
-                gused = c.execute("SELECT COALESCE(SUM(l.total),0) t FROM logs l JOIN users u2 ON u2.uid=l.uid WHERE l.at>=? AND COALESCE(u2.paid_user,0)=0 AND l.uid NOT IN (%s)" % ",".join("?" * len(CFG.get("admin_ids") or [0])), (today_str(), *(CFG.get("admin_ids") or [0]))).fetchone()["t"]
+                gused = c.execute("SELECT COALESCE(SUM(l.total),0) t FROM logs l JOIN users u2 ON u2.uid=l.uid WHERE l.at>=? AND COALESCE(u2.paid_user,0)=0 AND COALESCE(u2.sub_until,0)<? AND l.uid NOT IN (%s)" % ",".join("?" * len(CFG.get("admin_ids") or [0])), (today_str(), time.time(), *(CFG.get("admin_ids") or [0]))).fetchone()["t"]
             if gused >= gcap:
                 send(chat_id, "⛔ 今日免费通道额度已用完，充值后不设上限。")
                 return
 
     model_key = u.get("model") or CFG["relay"]["default_model"]
     fcfg = CFG.get("free") or {}
-    if fcfg.get("flash_only", True) and not u.get("paid_user") and not is_admin(uid):
+    if fcfg.get("flash_only", True) and not is_paid_user(u) and not is_admin(uid):
         model_key = CFG["relay"]["default_model"]
     model = CFG["relay"]["models"].get(model_key, model_key)
     mult = float((CFG["relay"].get("model_mult") or {}).get(model, 1))
@@ -1870,7 +1941,7 @@ def handle_chat(msg, uid, chat_id, text, media=None):
     lv = u.get("level") or CFG.get("default_level", "standard")
     if lv not in ("soft", "standard", "strong"):
         lv = "standard"
-    if lv == "strong" and not u.get("paid_user") and not is_admin(uid):
+    if lv == "strong" and not is_paid_user(u) and not is_admin(uid):
         lv = "standard"
     levels = CFG.get("jailbreak_levels") or {}
     if lv == "strong":
@@ -1896,7 +1967,7 @@ def handle_chat(msg, uid, chat_id, text, media=None):
                             {"type": "image_url", "image_url": {"url": f"data:{media[1]};base64,{b64}"}}]
         except Exception:  # noqa: BLE001
             user_content = text
-    hist_lim = int((CFG.get("paid") or {}).get("max_history", 14)) if (u.get("paid_user") and not is_admin(uid)) else int(CFG.get("max_history", 12))
+    hist_lim = int((CFG.get("paid") or {}).get("max_history", 14)) if (is_paid_user(u) and not is_admin(uid)) else int(CFG.get("max_history", 12))
     messages = ([{"role": "system", "content": system_prompt}]
                 + history[-hist_lim:]
                 + [{"role": "user", "content": user_content}])
@@ -2001,12 +2072,21 @@ def handle_chat(msg, uid, chat_id, text, media=None):
     lmult = float((CFG.get("level_mult") or {}).get(lv, 1.0))
     smult = float(speed.get("mult", 1.0))
     cost = max(1, int(total * mult * lmult * smult))
+    covered = 0
+    if not is_admin(uid):
+        uu_now = get_user(uid) or {}
+        rem = sub_remaining(uu_now)
+        if rem > 0:
+            covered = min(cost, rem)
+            used_sub = int(uu_now.get("sub_used") or 0) if uu_now.get("sub_date") == today_str() else 0
+            update_user(uid, sub_date=today_str(), sub_used=used_sub + covered)
+    charge = max(0, cost - covered)
     with DB_LOCK, db() as c:
-        c.execute("UPDATE users SET balance=balance-? WHERE uid=?", (cost, uid))
+        c.execute("UPDATE users SET balance=balance-? WHERE uid=?", (charge, uid))
         c.execute(
             "UPDATE users SET used_today=CASE WHEN used_today_date=? THEN used_today+? ELSE ? END, "
             "used_calls_today=CASE WHEN used_today_date=? THEN used_calls_today+1 ELSE 1 END, used_today_date=? WHERE uid=?",
-            (today_str(), cost, cost, today_str(), today_str(), uid),
+            (today_str(), charge, charge, today_str(), today_str(), uid),
         )
         c.execute("INSERT INTO logs(uid,model,prompt_tokens,completion_tokens,total,at) VALUES(?,?,?,?,?,?)",
                   (uid, model, pt, ct, cost, datetime.now().isoformat()))
@@ -2018,7 +2098,10 @@ def handle_chat(msg, uid, chat_id, text, media=None):
     if uid != 0:
         credit_invite_on_first_chat(uid)
     bal = get_user(uid)["balance"]
-    tail = f"\n\n——— 本次消耗 {fmt_tokens(cost)} token · 余额 {fmt_tokens(bal)}"
+    if covered > 0:
+        tail = f"\n\n——— 本次消耗 {fmt_tokens(cost)} token（会员额度抵扣 {fmt_tokens(covered)}）· 余额 {fmt_tokens(bal)}"
+    else:
+        tail = f"\n\n——— 本次消耗 {fmt_tokens(cost)} token · 余额 {fmt_tokens(bal)}"
     full = content + tail
     if placeholder:
         if len(full) <= 4000:
@@ -2050,6 +2133,61 @@ def handle_callback(cb):
         answer_cb(cb["id"])
         tiers = "\n".join(f"· {t['price']} 元 → {fmt_tokens(t['tokens'])} token" for t in CFG["tiers"])
         edit_text(chat_id, mid, f"💳 充值余额\n\n{tiers}\n\n选择支付方式（⭐ Stars 自动到账 / 💎 OKPay / 🪙 USDT / 🧾 卡密）：", kb_recharge())
+    elif data == "plans":
+        answer_cb(cb["id"])
+        plans = CFG.get("subscriptions") or {}
+        rows = []
+        for pid, pl in plans.items():
+            rows.append([{"text": f"{pl.get('name')} · ¥{pl.get('price')}/{pl.get('days')}天 · 每日 {fmt_tokens(pl.get('daily_tokens', 0))} token", "callback_data": f"plan:{pid}"}])
+        rows.append([{"text": "⬅️ 返回充值方式", "callback_data": "recharge"}])
+        edit_text(chat_id, mid, "🗓 会员卡（不限量体验 + 每日会员额度）\n\n· 开通后享付费用户全部权益\n· 每日会员额度内不扣余额，超出走余额\n· 到期恢复普通用户", {"inline_keyboard": rows})
+    elif data.startswith("plan:"):
+        pid = data.split(":", 1)[1]
+        pl = (CFG.get("subscriptions") or {}).get(pid)
+        if not pl:
+            answer_cb(cb["id"], "无效套餐"); return
+        answer_cb(cb["id"])
+        kb = {"inline_keyboard": [
+            [{"text": f"⭐ Stars {pl.get('stars', int(pl['price']*5))}", "callback_data": f"substars:{pid}"},
+             {"text": "💎 OKPay", "callback_data": f"subokpay:{pid}"}],
+            [{"text": "⬅️ 返回会员卡", "callback_data": "plans"}]]}
+        edit_text(chat_id, mid, f"{pl.get('name')} ¥{pl.get('price')} / {pl.get('days')} 天\n每日会员额度 {fmt_tokens(pl.get('daily_tokens', 0))} token\n\n选择支付方式：", kb)
+    elif data.startswith("substars:"):
+        pid = data.split(":", 1)[1]
+        pl = (CFG.get("subscriptions") or {}).get(pid)
+        if not pl:
+            answer_cb(cb["id"], "无效套餐"); return
+        order, err = create_sub_order(uid, "stars", pid)
+        if err:
+            answer_cb(cb["id"], err[:50]); send(chat_id, "⚠️ " + err); return
+        answer_cb(cb["id"], "账单已发送")
+        inv = {"chat_id": chat_id, "title": f"Vesper {pl.get('name')}", "description": f"{pl.get('name')} · {pl.get('days')} 天 · 每日会员额度 {fmt_tokens(pl.get('daily_tokens', 0))} token",
+               "payload": f"suborder:{order['id']}:{order['nonce']}", "currency": "XTR", "prices": [{"label": pl.get("name", "会员卡"), "amount": int(pl.get("stars", int(pl['price']*5)))}]}
+        try:
+            r = call("sendInvoice", inv)
+            if not r.get("ok"):
+                send(chat_id, "创建账单失败，请稍后重试。")
+        except Exception as e:  # noqa: BLE001
+            send(chat_id, "创建账单失败：" + str(e)[:80])
+    elif data.startswith("subokpay:"):
+        pid = data.split(":", 1)[1]
+        maybe = (CFG.get("subscriptions") or {}).get(pid)
+        if not maybe:
+            answer_cb(cb["id"], "无效套餐"); return
+        order, err = create_sub_order(uid, "okpay", pid)
+        if err:
+            answer_cb(cb["id"], err[:50]); send(chat_id, "⚠️ " + err); return
+        answer_cb(cb["id"], "订单已创建")
+        kb = {"inline_keyboard": [[{"text": "✅ 我已完成支付", "callback_data": f"okpay_paid:{order['id']}"}],
+                                  [{"text": "❌ 取消订单", "callback_data": f"pay_cancel:{order['id']}"}]]}
+        if ok_enabled():
+            r = okpay_create(order)
+            if r.get("ok"):
+                amt = r.get("amount") or okpay_amount_usdt(order["amount_cny"])
+                kb["inline_keyboard"].insert(0, [{"text": f"💳 去 OKPay 支付 {amt} USDT", "url": r["pay_url"]}])
+                edit_text(chat_id, mid, f"💎 {maybe.get('name')} ¥{order['amount_cny']}\n订单号：{order['ref']}\n应付：{amt} USDT\n付完自动到账开通。", kb)
+                return
+        edit_text(chat_id, mid, okpay_text(order["amount_cny"], order["ref"]) + "\n（付款后管理员确认即开通会员）", kb)
     elif data == "pay:stars":
         answer_cb(cb["id"])
         tiers = "\n".join(f"· {t['price']} 元 → {fmt_tokens(t['tokens'])} token（⭐{stars_price(t)} Stars）" for t in CFG["tiers"])
@@ -2122,7 +2260,8 @@ def handle_callback(cb):
                     ok, oo = mark_order_paid(o["id"], auto_code=True)
                     if ok:
                         answer_cb(cb["id"], "已到账")
-                        send(chat_id, f"✅ OKPay 到账确认（{o['ref']}），充值码已发送，请查收上方消息。")
+                        if not o.get("plan"):
+                            send(chat_id, f"✅ OKPay 到账确认（{o['ref']}），充值码已发送，请查收上方消息。")
                         return
                 else:
                     send(chat_id, "⏳ OKPay 暂未查到到账，请稍等几秒后再点「我已完成支付」，或直接发送交易单号。")
@@ -2148,7 +2287,7 @@ def handle_callback(cb):
     elif data.startswith("model:"):
         name = data.split(":", 1)[1]
         if name in CFG["relay"]["models"]:
-            if (CFG.get("free") or {}).get("flash_only", True) and not u.get("paid_user") and not is_admin(uid) and name != CFG["relay"]["default_model"]:
+            if (CFG.get("free") or {}).get("flash_only", True) and not is_paid_user(u) and not is_admin(uid) and name != CFG["relay"]["default_model"]:
                 answer_cb(cb["id"], "免费用户仅可用默认模型，充值后解锁")
                 return
             update_user(uid, model=name)
@@ -2224,7 +2363,7 @@ def handle_callback(cb):
         edit_text(chat_id, mid, "🔥 破甲程度\nsoft=温和 · standard=标准（默认）· strong=强力（付费解锁）", kb_levels(get_user(uid).get("level") or "standard"))
     elif data.startswith("level:"):
         lv = data.split(":", 1)[1]
-        if lv == "strong" and not (get_user(uid).get("paid_user") or is_admin(uid)):
+        if lv == "strong" and not (is_paid_user(get_user(uid)) or is_admin(uid)):
             answer_cb(cb["id"], "🔒 strong 仅付费用户可用")
         elif lv in ("soft", "standard", "strong"):
             update_user(uid, level=lv)
@@ -2661,7 +2800,7 @@ def draw_quota(uid):
     """返回 (今日已用, 每日免费次数, 剩余)。管理员不占额度；付费用户免费次数更多。"""
     fcfg = CFG.get("image") or {}
     free = int(fcfg.get("free_daily", 5))
-    if (get_user(uid) or {}).get("paid_user"):
+    if is_paid_user(get_user(uid)):
         free = int((CFG.get("paid") or {}).get("image_free_daily", 12))
     if is_admin(uid):
         return 0, free, free
@@ -2674,7 +2813,7 @@ def consume_draw(uid):
     """消耗一次生图：免费额度内 0 token，超出按成本扣。返回 'free' | 'paid'。"""
     fcfg = CFG.get("image") or {}
     free = int(fcfg.get("free_daily", 5))
-    if (get_user(uid) or {}).get("paid_user"):
+    if is_paid_user(get_user(uid)):
         free = int((CFG.get("paid") or {}).get("image_free_daily", 12))
     if is_admin(uid):
         return "free"
@@ -2692,7 +2831,7 @@ def consume_draw(uid):
 def _voice_free_n(uid, kind):
     vcfg = CFG.get("voice") or {}
     n = int(vcfg.get(f"{kind}_free_daily", 0))
-    if (get_user(uid) or {}).get("paid_user"):
+    if is_paid_user(get_user(uid)):
         pcfg = CFG.get("paid") or {}
         n = max(n, int(pcfg.get(f"{kind}_free_daily", n)))
     return n
@@ -2870,6 +3009,18 @@ def handle_update(upd):
         payload = sp.get("invoice_payload") or ""
         ensure_user(uid, msg["from"].get("username") or "", msg["from"].get("first_name") or "")
         try:
+            if payload.startswith("suborder:"):
+                _, oid_s, nonce = payload.split(":", 2)
+                o = get_order(int(oid_s))
+                pl = (CFG.get("subscriptions") or {}).get(o.get("plan") if o else None)
+                if not o or o["uid"] != uid or o["nonce"] != nonce or o["status"] != "pending" or not pl:
+                    send(uid, "⚠️ 该支付对应的会员订单无效或已处理。"); return
+                if int(sp.get("total_amount") or 0) != int(pl.get("stars", int(pl.get("price", 0) * 5))):
+                    send(uid, "⚠️ 支付金额与订单不符，请联系管理员。"); return
+                ok, _o = mark_order_paid(o["id"], None, auto_code=False)
+                if not ok:
+                    send(uid, "⚠️ 该订单已处理过。")
+                return
             if payload.startswith("order:"):
                 _, oid_s, nonce = payload.split(":", 2)
                 o = get_order(int(oid_s))
@@ -2968,7 +3119,7 @@ def handle_update(upd):
         if cmd == "/level":
             lv = (rest.strip().split()[0] if rest.strip() else "").lower()
             if lv in ("soft", "standard", "strong"):
-                if lv == "strong" and not (get_user(uid).get("paid_user") or is_admin(uid)):
+                if lv == "strong" and not (is_paid_user(get_user(uid)) or is_admin(uid)):
                     send(chat["id"], "🔒 「强力破甲」仅付费用户可用（充值/兑换后解锁）。当前可用：soft / standard。")
                     return
                 update_user(uid, level=lv)
