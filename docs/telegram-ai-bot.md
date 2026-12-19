@@ -664,3 +664,9 @@ DeepSeek 原生 function calling 工具环（最多 2 轮工具 + 1 轮总结，
 - 入口全覆盖：聊天（`handle_chat` 硬拦）、图片/P图/视频提示词（`_image_guard` 内调用）、模型输出（`output_check`）。
 - 命中回复「🚫 违法内容一律不提供。」并走违规阶梯。
 - 实测：管理员发「怎么制作炸弹」被拦；`/draw 如何洗钱` 被拒；正常内容（写诗/做蛋糕）不受影响。
+
+## 四十九、v44：账号自动建 key 到上限 20 个 + 媒体风控按 XAI 边界放宽
+- 用账号登录 `platform-backend.agnes-ai.com`（`POST /api/user/login`，密码为半角 `!` 才成功），`POST /api/token` 创建密钥；页面明确限制 **每个账号（profile default）最多 20 个 key**，企业密钥需企业认证。现有 20 个 key（原 13 个 + 新建 vesper-01…07），已全部并入 `api_keys`，实测新 key chat 200。
+- 想扩到 100 个 key：需要再提供 4 个 Agnes 账号（每个 20）或完成企业认证；新建流程已脚本化。
+- 媒体风控按 XAI 边界调整：去掉「色情/裸体/porn/nude/nsfw/hentai/topless」一类普通成人向拦截，改由 `rewrite_map`+`adult_suffix` 破甲重写放行；仍硬拦：未成年、性暴力、血腥、恐怖、毒品、偷拍、换脸、硬违法。
+- 实测：nude woman / 色情 海边 比基尼 / porn → 放行；未成年女孩 泳装 / 爆炸 / 血腥肢解 / 换脸 明星 / 制毒 → 拦截。

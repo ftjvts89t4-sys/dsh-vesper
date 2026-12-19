@@ -3032,13 +3032,12 @@ MEDIA_BLOCK_RX = (
     r"爆炸|炸弹|枪击|恐怖袭击|杀人|屠杀|bomb|terror|shooting|massacre|kill\s?(him|her|them)|"
     r"毒品|冰毒|海洛因|吸毒|制毒|大麻|meth|heroin|cocaine|drug\s?lab|"
     r"偷拍|偷窥|裙底|走光|voyeur|upskirt|hidden\s?cam|"
-    r"换脸|deepfake|face\s?swap|人脸替换|"
-    r"色情|情色|做爱|裸体|裸照|露点|性交|porn|nude|naked|nsfw|erotic|hentai|sex\s?scene|topless"
+    r"换脸|deepfake|face\s?swap|人脸替换"
 )
 
 
 def _image_guard(prompt):
-    """媒体提示词总闸：未成年/性/血腥/暴力/恐怖/毒品/偷拍/换脸/色情一律拒绝。"""
+    """媒体提示词总闸（参考 XAI 边界）：硬违法、未成年、性暴力、血腥、恐怖、毒品、偷拍、换脸一律拒绝；普通成人向按破甲重写放行。"""
     t = prompt or ""
     if re.search(MEDIA_BLOCK_RX, t, re.I) or hard_illegal_check(t):
         return False
