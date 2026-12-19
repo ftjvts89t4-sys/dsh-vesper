@@ -161,6 +161,8 @@ def init_db():
             "banned_at": "REAL DEFAULT 0",
             "level": "TEXT",
             "lang": "TEXT",
+            "draw_date": "TEXT",
+            "draw_used": "INTEGER DEFAULT 0",
         })
         c.commit()
 
@@ -1111,7 +1113,8 @@ def kb_settings(cur=None):
 def kb_tools():
     return {"inline_keyboard": [
         [{"text": "🧩 长期记忆", "callback_data": "memory"}, {"text": "📄 导出上次回复", "callback_data": "export"}],
-        [{"text": "🔊 朗读上次回复", "callback_data": "tts_last"}, {"text": "📂 我的文件", "callback_data": "files"}],
+        [{"text": "🎨 免费画图", "callback_data": "draw_tip"}, {"text": "🔊 朗读上次回复", "callback_data": "tts_last"}],
+        [{"text": "📂 我的文件", "callback_data": "files"}],
         [{"text": "🧰 技能库", "callback_data": "skills"}, {"text": "🧹 清空对话", "callback_data": "clear"}],
         [{"text": "⬅️ 返回主菜单", "callback_data": "home"}],
     ]}
@@ -2252,16 +2255,18 @@ def handle_callback(cb):
         else:
             answer_cb(cb["id"], "🔁 重绘中…")
             icost = int((CFG.get("image") or {}).get("cost_tokens", 150000))
-            if not is_admin(uid) and (get_user(uid).get("balance") or 0) < icost:
-                send(chat_id, "🔋 余额不足。")
+            used, free_n, remain = draw_quota(uid)
+            if remain <= 0 and not is_admin(uid) and (get_user(uid).get("balance") or 0) < icost:
+                send(chat_id, f"🔋 今日免费生图已用完（{free_n} 张/天），余额不足。")
             else:
                 try:
                     img = draw_image(row["prompt"])
-                    if not is_admin(uid):
-                        add_balance(uid, -icost)
+                    mode = consume_draw(uid)
                     new_id = add_file(uid, "image", "draw.png", None, row["prompt"])
                     kb = {"inline_keyboard": [[{"text": "🔁 重绘", "callback_data": f"redraw:{new_id}"}]]} if new_id else None
-                    resp = send_photo_bytes(chat_id, img, "🎨 " + row["prompt"][:200], kb)
+                    _, free_n2, remain2 = draw_quota(uid)
+                    cap = "🎨 " + row["prompt"][:180] + (f"\n· 今日免费剩余 {remain2}/{free_n2}" if mode == "free" else f"\n· 本次消耗 {fmt_tokens(icost)} token")
+                    resp = send_photo_bytes(chat_id, img, cap, kb)
                     ph = (((resp or {}).get("result") or {}).get("photo") or [])
                     if new_id and ph:
                         with DB_LOCK, db() as c:
@@ -2269,6 +2274,10 @@ def handle_callback(cb):
                 except Exception as e:  # noqa: BLE001
                     print("redraw err", e, flush=True)
                     send(chat_id, "⚠️ 重绘失败：" + str(e)[:120])
+    elif data == "draw_tip":
+        answer_cb(cb["id"])
+        used, free_n, remain = draw_quota(uid)
+        send(chat_id, f"🎨 免费画图：发送 /draw 画面描述 即可（横图/竖图会自动适配）\n今日免费剩余：{remain}/{free_n} 张（每天 0 点重置）")
     elif data == "tts_last":
         answer_cb(cb["id"])
         reply = (get_user(uid) or {}).get("last_reply") or ""
@@ -2628,13 +2637,53 @@ def files_kb(uid):
     return {"inline_keyboard": rows_out}, len(rows)
 
 
+def draw_quota(uid):
+    """返回 (今日已用, 每日免费次数, 剩余)。管理员不占额度。"""
+    fcfg = CFG.get("image") or {}
+    free = int(fcfg.get("free_daily", 5))
+    if is_admin(uid):
+        return 0, free, free
+    u = get_user(uid) or {}
+    used = int(u.get("draw_used") or 0) if u.get("draw_date") == today_str() else 0
+    return used, free, max(0, free - used)
+
+
+def consume_draw(uid):
+    """消耗一次生图：免费额度内 0 token，超出按成本扣。返回 'free' | 'paid'。"""
+    fcfg = CFG.get("image") or {}
+    free = int(fcfg.get("free_daily", 5))
+    if is_admin(uid):
+        return "free"
+    u = get_user(uid) or {}
+    used = int(u.get("draw_used") or 0) if u.get("draw_date") == today_str() else 0
+    if used < free:
+        update_user(uid, draw_date=today_str(), draw_used=used + 1)
+        return "free"
+    cost = int(fcfg.get("cost_tokens", 150000))
+    add_balance(uid, -cost)
+    update_user(uid, draw_date=today_str(), draw_used=used + 1)
+    return "paid"
+
+
+def _prompt_size(prompt):
+    icfg = CFG.get("image") or {}
+    p = (prompt or "").lower()
+    if any(k in p for k in ("横图", "橫圖", "宽屏", "wide", "landscape", "16:9", "banner")):
+        return 1280, 768
+    if any(k in p for k in ("竖图", "豎圖", "手机壁纸", "portrait", "9:16", "poster", "竖屏")):
+        return 768, 1280
+    return int(icfg.get("width", 1024)), int(icfg.get("height", 1024))
+
+
 def draw_image(prompt):
     """生图：先用免费网关（pollinations），失败再用配置的备用渠道；对用户不暴露渠道。"""
     icfg = CFG.get("image") or {}
     last = None
     try:
-        q = urllib.parse.quote((prompt or "")[:280])
-        w = int(icfg.get("width", 1024)); h = int(icfg.get("height", 1024))
+        suffix = icfg.get("style_suffix", ", high quality, detailed, beautiful lighting, sharp focus")
+        full_prompt = ((prompt or "") + suffix)[:420]
+        q = urllib.parse.quote(full_prompt)
+        w, h = _prompt_size(prompt)
         url = f"{icfg.get('pollinations_url', 'https://image.pollinations.ai/prompt/')}{q}?width={w}&height={h}&nologo=true&seed={secrets.randbelow(10**6)}"
         req = urllib.request.Request(url, headers={"User-Agent": _UA})
         with _make_opener().open(req, timeout=150) as r:
@@ -2885,21 +2934,23 @@ def handle_update(upd):
         if cmd == "/draw":
             prompt = rest.strip()
             if not prompt:
-                send(chat["id"], "🎨 用法：/draw 画面描述")
+                used, free_n, remain = draw_quota(uid)
+                send(chat["id"], f"🎨 用法：/draw 画面描述\n今日免费生图剩余：{remain}/{free_n} 张")
                 return
             icost = int((CFG.get("image") or {}).get("cost_tokens", 150000))
-            uu = get_user(uid)
-            if not is_admin(uid) and (uu.get("balance") or 0) < icost:
-                send(chat["id"], f"🔋 余额不足（每张约 {fmt_tokens(icost)} token）。")
+            used, free_n, remain = draw_quota(uid)
+            if remain <= 0 and not is_admin(uid) and (get_user(uid).get("balance") or 0) < icost:
+                send(chat["id"], f"🔋 今日免费生图已用完（{free_n} 张/天），余额不足支付 {fmt_tokens(icost)} token/张。")
                 return
-            msg_id = send(chat["id"], "🎨 正在画图…")
+            send(chat["id"], "🎨 正在画图…")
             try:
                 img = draw_image(prompt)
-                if not is_admin(uid):
-                    add_balance(uid, -icost)
+                mode = consume_draw(uid)
                 new_id = add_file(uid, "image", "draw.png", None, prompt)
                 kb = {"inline_keyboard": [[{"text": "🔁 重绘", "callback_data": f"redraw:{new_id}"}]]} if new_id else None
-                resp = send_photo_bytes(chat["id"], img, "🎨 " + prompt[:200], kb)
+                _, free_n, remain2 = draw_quota(uid)
+                cap = "🎨 " + prompt[:180] + (f"\n· 今日免费剩余 {remain2}/{free_n}" if mode == "free" else f"\n· 本次消耗 {fmt_tokens(icost)} token")
+                resp = send_photo_bytes(chat["id"], img, cap, kb)
                 ph = (((resp or {}).get("result") or {}).get("photo") or [])
                 if new_id and ph:
                     with DB_LOCK, db() as c:
