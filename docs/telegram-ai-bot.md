@@ -485,3 +485,13 @@ DeepSeek 原生 function calling 工具环（最多 2 轮工具 + 1 轮总结，
 - 硬底线：`_image_guard()` 拦截含未成年/幼女/萝莉/child/underage/loli/teen 的提示（记违规 + 拒绝）。
 - 限流兜底：`draw_image` 遇 402 FREE_LIMIT 解析 `Retry after Ns` → `/draw` 回复「🎨 画图通道忙，请 N 秒后再试（免费额度不扣）」。
 - 配置：`config.json → image`：`jailbreak`、`rewrite_map`、`adult_suffix`。
+
+## 二十七、v22：预算放宽——付费用户「充多少用多少」不设上限，白嫖用户温和限制
+- 付费用户（`paid_user=1`，充值/兑换/管理员加款后置位）：**不再受单用户日上限与全站上限约束**，余额花完为止。
+- 免费（未付费）用户：
+  - 每日免费 token 3 万（终身上限 100 万）；
+  - 免费用户日用量上限 `free.daily_use_cap=300000`（原 15 万，放宽一倍）；
+  - 全站免费通道日上限 `free.global_free_daily_cap=2000 万`，只统计未付费用户（付费+管理员的用量不计入、不被拦）；
+  - 仍仅可用 deepseek4.1flash；邀请 3 万/人，日 10 人，终身 100 万。
+- `budget.user_daily_cap/global_daily_cap` 置 0 表示不启用（旧字段保留）。
+- 实测：付费用户即使 used_today 超 9900 万也不拦；免费用户 used_today=40 万时提示「今日免费额度已用完，充值后不设上限」。

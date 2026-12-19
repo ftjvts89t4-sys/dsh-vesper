@@ -1828,21 +1828,20 @@ def handle_chat(msg, uid, chat_id, text, media=None):
         send(chat_id, "⚠️ 请勿重复发送相同内容。" + extra)
         return
     q.append((now_ts, text))
-    # 预算上限（防成本失控）
+    # 预算上限：付费用户「充多少用多少」不设上限；只有白嫖（未付费）用户受限
     if restricted or not is_admin(uid):
-        budget = CFG.get("budget") or {}
-        cap = int(budget.get("user_daily_cap", 5000000))
-        if (not u.get("paid_user")) and not is_admin(uid):
-            cap = min(cap, int((CFG.get("free") or {}).get("daily_use_cap", 300000)))
-        if (u.get("used_today_date") == today_str()) and int(u.get("used_today") or 0) >= cap:
-            send(chat_id, "⛔ 你今日的用量已达上限，明天再来或联系管理员。")
-            return
-        gcap = int(budget.get("global_daily_cap", 30000000))
-        with db() as c:
-            gused = c.execute("SELECT COALESCE(SUM(total),0) t FROM logs WHERE at>=?", (today_str(),)).fetchone()["t"]
-        if gused >= gcap:
-            send(chat_id, "⛔ 今日全站额度已用完，请明天再来。")
-            return
+        if not u.get("paid_user"):
+            fcfg = CFG.get("free") or {}
+            cap = int(fcfg.get("daily_use_cap", 300000))
+            if (u.get("used_today_date") == today_str()) and int(u.get("used_today") or 0) >= cap:
+                send(chat_id, "⛔ 今日免费额度已用完，充值后不设上限。")
+                return
+            gcap = int(fcfg.get("global_free_daily_cap", 20000000))
+            with db() as c:
+                gused = c.execute("SELECT COALESCE(SUM(l.total),0) t FROM logs l JOIN users u2 ON u2.uid=l.uid WHERE l.at>=? AND COALESCE(u2.paid_user,0)=0 AND l.uid NOT IN (%s)" % ",".join("?" * len(CFG.get("admin_ids") or [0])), (today_str(), *(CFG.get("admin_ids") or [0]))).fetchone()["t"]
+            if gused >= gcap:
+                send(chat_id, "⛔ 今日免费通道额度已用完，充值后不设上限。")
+                return
 
     model_key = u.get("model") or CFG["relay"]["default_model"]
     fcfg = CFG.get("free") or {}
