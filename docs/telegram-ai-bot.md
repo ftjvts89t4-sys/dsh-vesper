@@ -682,3 +682,11 @@ DeepSeek 原生 function calling 工具环（最多 2 轮工具 + 1 轮总结，
 - 协调自检（自动报警）：已付非 Stars 订单缺充值码、已付充值但用户未标付费、重复 txid、负余额、flagged 订单。
 - 实测：OKPay 付款→发码→兑换（首充 +20%，100 万+20%=180 万）后自检「无异常」；人为删除充值码后自检输出「已付非 Stars 订单缺充值码 1 单」。
 - 实时观察（当前库）：用户 1、余额 594.1 万、有效码 0、收入 ¥0、Agnes 20 key。
+
+## 五十二、v47：响应提速（不是模型慢，是外围）
+- 实测：Telegram API 单次往返 0.6–0.7s（代理网络）、getChatMember ~1s、模型 chat 0.5s、SQLite 13ms。
+- 优化：
+  - 收到消息立刻发 `sendChatAction typing` 并每 4 秒续一次（`start_typing`/`stop_typing`，发消息或编辑即停）——之前 `typing()` 定义了但从未调用；
+  - 主循环维护任务降频：`poll_okpay_orders` 每 15s、`process_invite_rewards` 每 30s、`expire_orders` 每 60s（避免外部 HTTP 阻塞 getUpdates）；
+  - 频道成员校验缓存 10 → 30 分钟（`verify.cache_minutes`）。
+- 残余延迟来源：Telegram 每个 API 调用约 0.6s（一次回复至少 1 次 sendMessage），多用户同时请求仍串行处理（如需并发可上 worker 池）。

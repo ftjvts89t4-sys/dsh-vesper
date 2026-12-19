@@ -400,6 +400,8 @@ def split_text(text, limit=3900):
 
 
 def send(chat_id, text, reply_markup=None, reply_to=None, allow_edit=True):
+    if text:
+        stop_typing(chat_id)
     last_id = None
     chunks = split_text(text) if allow_edit else [text[i:i + 3900] for i in range(0, max(len(text), 1), 3900)]
     for chunk in chunks:
@@ -434,6 +436,7 @@ def answer_cb(cb_id, text=None, url=None):
 
 
 def edit_text(chat_id, message_id, text, reply_markup=None):
+    stop_typing(chat_id)
     payload = {"chat_id": chat_id, "message_id": message_id, "text": text, "disable_web_page_preview": True}
     if reply_markup is not None:
         payload["reply_markup"] = reply_markup
@@ -445,11 +448,41 @@ def edit_text(chat_id, message_id, text, reply_markup=None):
         print("edit err", e, flush=True)
 
 
+_TYPING = {}
+
+
 def typing(chat_id):
     try:
         call("sendChatAction", {"chat_id": chat_id, "action": "typing"})
     except Exception:  # noqa: BLE001
         pass
+
+
+def start_typing(chat_id, max_seconds=150):
+    """立刻发 typing 并每 4 秒续一次；有消息发出或超时自动停。"""
+    old = _TYPING.pop(chat_id, None)
+    if old:
+        old.set()
+    stop = threading.Event()
+    _TYPING[chat_id] = stop
+    deadline = time.time() + max_seconds
+
+    def run():
+        while not stop.is_set() and time.time() < deadline:
+            try:
+                call("sendChatAction", {"chat_id": chat_id, "action": "typing"})
+            except Exception:  # noqa: BLE001
+                pass
+            stop.wait(4.0)
+
+    threading.Thread(target=run, daemon=True).start()
+    return stop
+
+
+def stop_typing(chat_id):
+    st = _TYPING.pop(chat_id, None)
+    if st:
+        st.set()
 
 
 # ================================================================ moderation
@@ -1945,6 +1978,7 @@ def handle_chat(msg, uid, chat_id, text, media=None):
         left = int((u["muted_until"] - time.time()) // 60) + 1
         send(chat_id, f"⏳ 你因违规被临时禁言，约 {left} 分钟后恢复。")
         return
+    start_typing(chat_id)
     if not rate_ok(uid):
         action, n = register_violation(uid, "flood", "rate_limit", text[:100])
         extra = "\n🚫 多次违规，账号已封禁。" if action == "banned" else ""
@@ -2813,6 +2847,7 @@ def handle_media(msg, uid, chat_id):
         send(chat_id, "🚫 你的账号已被封禁。")
         return
     caption = (msg.get("caption") or "").strip()
+    start_typing(chat_id)
     doc = msg.get("document") or {}
     if msg.get("photo"):
         fid = msg["photo"][-1]["file_id"]
@@ -3784,6 +3819,7 @@ def handle_voice(msg, uid, chat_id):
     fid = voice.get("file_id")
     if not fid:
         return
+    start_typing(chat_id)
     vcfg = CFG.get("voice") or {}
     cost = int(vcfg.get("asr_cost_tokens", 5000))
     _used, _free, _remain = voice_quota(uid, "asr")
@@ -4168,6 +4204,7 @@ def main():
         pass
     print("vesper_ai_bot v2 started", time.strftime("%F %T"), "pid", os.getpid(), flush=True)
     offset = 0
+    last_ok = last_inv = last_exp = 0.0
     while True:
         try:
             try:
@@ -4177,10 +4214,14 @@ def main():
                     break
             except Exception:  # noqa: BLE001
                 pass
+            _now = time.time()
             handle_reminders()
-            expire_orders()
-            poll_okpay_orders()
-            process_invite_rewards()
+            if _now - last_exp > 60:
+                expire_orders(); last_exp = _now
+            if _now - last_ok > 15:
+                poll_okpay_orders(); last_ok = _now
+            if _now - last_inv > 30:
+                process_invite_rewards(); last_inv = _now
             res = call("getUpdates", {"offset": offset, "timeout": 25}, timeout=40)
             for upd in res.get("result", []):
                 offset = upd["update_id"] + 1
