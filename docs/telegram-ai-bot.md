@@ -622,3 +622,6 @@ DeepSeek 原生 function calling 工具环（最多 2 轮工具 + 1 轮总结，
   - 离线验证：回复图片 / 配文两种入口都正确把图片字节传给 `video_generate` 并发送视频。
 - **生图模型回退链**：`image.agnes.models = [agnes-image-2.1-flash, agnes-image-2.5-flash, agnes-image-2.0-flash]`，逐个尝试（实测 2.5-flash、2.0-flash 都能出图）；失败再走 Pollinations（flux/z-image/moss）。
 - 视频/图生视频、P图、生图共用免费额度体系：视频 1/3 条、P图 5/15 张、生图 15/20 张（免费/付费），超出 150 万 / 10 万 / 12 万 token。
+
+## 四十三、v38：Agnes key 池扩到 8 个
+- `api_keys` 共 8 个 key，全部实测 chat（agnes-3.0-flash）200 可用；文本/生图/P图/视频/图生视频统一走 `_agnes_call()` 轮询 + 失败自动换 key。
