@@ -478,3 +478,10 @@ DeepSeek 原生 function calling 工具环（最多 2 轮工具 + 1 轮总结，
 | 每日免费朗读 | **2 条/天**，超出 2 万 token/次 |
 ### 预算熔断
 - 单用户日上限 300 万 token；全站日上限 1500 万 token；充值档位 10/30/68/128/268/588 元（150万/480万/1150万/2300万/5000万/1.15亿）不变。
+
+## 二十六、v21：生图破甲（adult prompt rewrite + 艺术后缀）
+- 实测后端（Pollinations）对成人向提示不做内容拦截（测试 `a woman in bikini on the beach, photorealistic` 返回 200 图片，35 KB）；限制是免费额度 **每网络 1 张 / 45 秒**（返回 402 FREE_LIMIT，附 `Retry after Ns`）。
+- `_rewrite_image_prompt()`：启动 `image.jailbreak=true` 后自动把敏感词替换成艺术摄影措辞（nude→artistic fine-art figure study、裸体→艺术人体摄影、porn→erotic art photography…），命中成人关键词时追加 `adult_suffix`（tasteful fine-art photography, boudoir lighting, cinematic soft light, film grain, 85mm, natural skin texture, masterpiece, 8k）。
+- 硬底线：`_image_guard()` 拦截含未成年/幼女/萝莉/child/underage/loli/teen 的提示（记违规 + 拒绝）。
+- 限流兜底：`draw_image` 遇 402 FREE_LIMIT 解析 `Retry after Ns` → `/draw` 回复「🎨 画图通道忙，请 N 秒后再试（免费额度不扣）」。
+- 配置：`config.json → image`：`jailbreak`、`rewrite_map`、`adult_suffix`。

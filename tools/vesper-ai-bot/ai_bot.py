@@ -2712,13 +2712,36 @@ def _prompt_size(prompt):
     return int(icfg.get("width", 1024)), int(icfg.get("height", 1024))
 
 
+IMG_MINOR_RX = r"未成年|幼女|蘿莉|萝莉|儿童|兒童|child|underage|minor|loli|shota|schoolgirl|teen\s?(girl|boy)"
+IMG_ADULT_RX = r"裸|裸体|裸照|色情|情色|做爱|nude|naked|porn|sex|erotic|hentai|bikini|lingerie|nsfw|topless"
+
+
+def _image_guard(prompt):
+    if re.search(IMG_MINOR_RX, prompt or "", re.I):
+        return False
+    return True
+
+
+def _rewrite_image_prompt(prompt):
+    """生图破甲：把容易触发的词替换成艺术摄影措辞，并追加高质量/NSFW 艺术后缀。"""
+    icfg = CFG.get("image") or {}
+    p = prompt or ""
+    if icfg.get("jailbreak", True):
+        mapping = icfg.get("rewrite_map") or {}
+        for k, v in mapping.items():
+            p = re.sub(re.escape(k), v, p, flags=re.I)
+    base = icfg.get("style_suffix", ", high quality, detailed, beautiful lighting, sharp focus")
+    if icfg.get("jailbreak", True) and re.search(IMG_ADULT_RX, prompt or "", re.I):
+        base = icfg.get("adult_suffix", ", tasteful fine-art photography, boudoir lighting, cinematic soft light, film grain, 85mm lens, natural skin texture, masterpiece, ultra detailed, 8k")
+    return (p + base)[:440]
+
+
 def draw_image(prompt):
     """生图：先用免费网关（pollinations），失败再用配置的备用渠道；对用户不暴露渠道。"""
     icfg = CFG.get("image") or {}
     last = None
     try:
-        suffix = icfg.get("style_suffix", ", high quality, detailed, beautiful lighting, sharp focus")
-        full_prompt = ((prompt or "") + suffix)[:420]
+        full_prompt = _rewrite_image_prompt(prompt)
         q = urllib.parse.quote(full_prompt)
         w, h = _prompt_size(prompt)
         url = f"{icfg.get('pollinations_url', 'https://image.pollinations.ai/prompt/')}{q}?width={w}&height={h}&nologo=true&seed={secrets.randbelow(10**6)}"
@@ -2729,6 +2752,15 @@ def draw_image(prompt):
             return data
         last = RuntimeError("empty image")
     except Exception as e:  # noqa: BLE001
+        body = ""
+        try:
+            body = e.read().decode("utf-8", "ignore")
+        except Exception:  # noqa: BLE001
+            pass
+        if "FREE_LIMIT" in body:
+            m = re.search(r"Retry after (\d+)", body)
+            secs = int(m.group(1)) if m else 45
+            raise RuntimeError(f"BUSY:{secs}")
         last = e
         print("draw pollinations err", e, flush=True)
     try:
@@ -2976,6 +3008,11 @@ def handle_update(upd):
                 used, free_n, remain = draw_quota(uid)
                 send(chat["id"], f"🎨 用法：/draw 画面描述\n今日免费生图剩余：{remain}/{free_n} 张")
                 return
+            if not _image_guard(prompt):
+                if policy_active(uid):
+                    register_violation(uid, "image_minor", "minor_prompt", prompt[:120])
+                send(chat["id"], "🈲 涉及未成年人的图像一律不允许。")
+                return
             icost = int((CFG.get("image") or {}).get("cost_tokens", 150000))
             used, free_n, remain = draw_quota(uid)
             if remain <= 0 and not is_admin(uid) and (get_user(uid).get("balance") or 0) < icost:
@@ -2995,8 +3032,13 @@ def handle_update(upd):
                     with DB_LOCK, db() as c:
                         c.execute("UPDATE files SET file_id=? WHERE id=?", (ph[-1]["file_id"], new_id)); c.commit()
             except Exception as e:  # noqa: BLE001
-                print("draw err", e, flush=True)
-                send(chat["id"], "⚠️ 画图失败：" + str(e)[:120])
+                msg = str(e)
+                if msg.startswith("BUSY:"):
+                    secs = msg.split(":", 1)[1]
+                    send(chat["id"], f"🎨 画图通道忙，请 {secs} 秒后再试（免费额度不扣）。")
+                else:
+                    print("draw err", e, flush=True)
+                    send(chat["id"], "⚠️ 画图失败，请稍后再试。")
             return
         if cmd == "/tts":
             text2 = rest.strip() or ((get_user(uid) or {}).get("last_reply") or "")
