@@ -542,3 +542,8 @@ DeepSeek 原生 function calling 工具环（最多 2 轮工具 + 1 轮总结，
 - 管理员 `/report`：今日收入（按渠道）/ 会员卡单数 / 卡密兑换数 / 用户数（新增/付费/会员）/ 调用次数与 token / 活跃人数 / 待处理订单 / 违规数。
 - `/top`：邀请排行榜 Top10（用户名或尾号脱敏显示）。
 - 实测：/report 正常输出；/top 输出排行榜；套餐列表包含 week/month/quarter/year。
+
+## 三十五、v30：去水印说明
+- 截图里的 `pollinations.ai` 水印来自旧版免费经典接口 `image.pollinations.ai`（19:28 的图，那时还没配 key；nologo 参数在当时无效）。
+- 现在已配置 `image.api_key` 走 `gen.pollinations.ai/image?model=black-forest-labs/flux.1-schnell`，实测 1024×1024 出图无任何水印（/tmp/gen_live2.jpg 验证）；且 key 存在时不再回退到经典接口（不会出现带水印的图）。
+- key 配额用尽时直接提示画图失败/稍后重试，不降级到带水印通道。
