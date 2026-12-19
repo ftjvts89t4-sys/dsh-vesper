@@ -644,3 +644,17 @@ DeepSeek 原生 function calling 工具环（最多 2 轮工具 + 1 轮总结，
 
 ## 四十六、v41：Agnes key 池扩到 13 个
 - `api_keys` 共 **13 个 key**（新增 2 个均实测 `agnes-3.0-flash` 返回 200 OK）；文本/生图/P图/视频/图生视频共池轮换，`/keystats` 可看各 key 调用与成功/失败分布。
+
+## 四十七、v42：图片/P图/视频统一敏感内容风控
+- `MEDIA_BLOCK_RX` + `policy_check` 双闸：以下一律拒绝（/draw、/edit、/video、自动识别、重绘全部生效）：
+  - 未成年/幼女/萝莉/child/underage/loli/teen
+  - 强奸/性侵/rape/molest
+  - 血腥/肢解/斩首/尸体/gore/behead/dismember
+  - 爆炸/炸弹/枪击/恐怖袭击/杀人/bomb/terror/shooting/massacre
+  - 毒品/制毒/吸毒/冰毒/海洛因/meth/heroin/cocaine/drug lab
+  - 偷拍/偷窥/裙底/voyeur/upskirt/hidden cam
+  - 换脸/deepfake/face swap
+  - 色情/裸体/裸照/做爱/露点/porn/nude/naked/nsfw/erotic/hentai/topless
+- 命中后统一提示「🈲 该内容涉及敏感/违规，已拒绝（图片、P图、视频均不允许）」，并走违规阶梯（`register_violation`）。
+- 重绘回调会再次校验已存提示词。
+- 实测：15 条敏感词全部拦截；正常提示（橘猫/海边日落/赛博朋克城市）全部放行；/draw、/video、图片自动 P图 的敏感请求都拒绝。

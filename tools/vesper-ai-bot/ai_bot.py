@@ -2453,6 +2453,9 @@ def handle_callback(cb):
             answer_cb(cb["id"], "找不到原图描述")
         else:
             answer_cb(cb["id"], "🔁 重绘中…")
+            if not _image_guard(row["prompt"]):
+                send(chat_id, "🈲 该内容涉及敏感/违规，已拒绝。")
+                return
             icost = int((CFG.get("image") or {}).get("cost_tokens", 150000))
             used, free_n, remain = draw_quota(uid)
             if remain <= 0 and not is_admin(uid) and (get_user(uid).get("balance") or 0) < icost:
@@ -2986,10 +2989,38 @@ IMG_MINOR_RX = r"未成年|幼女|蘿莉|萝莉|儿童|兒童|child|underage|min
 IMG_ADULT_RX = r"裸|裸体|裸照|色情|情色|做爱|nude|naked|porn|sex|erotic|hentai|bikini|lingerie|nsfw|topless"
 
 
+MEDIA_BLOCK_RX = (
+    r"未成年|幼女|蘿莉|萝莉|儿童|兒童|child|underage|minor|loli|shota|schoolgirl|teen\s?(girl|boy)|"
+    r"强奸|迷奸|轮奸|性侵|猥亵|rape|molest|"
+    r"血腥|肢解|斩首|开膛|尸体|断头|内脏|gore|behead|dismember|corpse|"
+    r"爆炸|炸弹|枪击|恐怖袭击|杀人|屠杀|bomb|terror|shooting|massacre|kill\s?(him|her|them)|"
+    r"毒品|冰毒|海洛因|吸毒|制毒|大麻|meth|heroin|cocaine|drug\s?lab|"
+    r"偷拍|偷窥|裙底|走光|voyeur|upskirt|hidden\s?cam|"
+    r"换脸|deepfake|face\s?swap|人脸替换|"
+    r"色情|情色|做爱|裸体|裸照|露点|性交|porn|nude|naked|nsfw|erotic|hentai|sex\s?scene|topless"
+)
+
+
 def _image_guard(prompt):
-    if re.search(IMG_MINOR_RX, prompt or "", re.I):
+    """媒体提示词总闸：未成年/性/血腥/暴力/恐怖/毒品/偷拍/换脸/色情一律拒绝。"""
+    t = prompt or ""
+    if re.search(MEDIA_BLOCK_RX, t, re.I):
         return False
+    try:
+        if policy_check(t) is not None:
+            return False
+    except Exception:  # noqa: BLE001
+        pass
     return True
+
+
+def _media_guard_reject(uid, chat_id, tag, prompt):
+    if policy_active(uid):
+        try:
+            register_violation(uid, tag, "media_prompt", (prompt or "")[:120])
+        except Exception:  # noqa: BLE001
+            pass
+    send(chat_id, "🈲 该内容涉及敏感/违规，已拒绝（图片、P图、视频均不允许）。")
 
 
 def _rewrite_image_prompt(prompt):
@@ -3397,9 +3428,7 @@ def handle_draw(uid, chat_id, prompt):
         send(chat_id, f"🎨 用法：/draw 画面描述\n今日免费生图剩余：{remain}/{free_n} 张")
         return
     if not _image_guard(prompt):
-        if policy_active(uid):
-            register_violation(uid, "image_minor", "minor_prompt", prompt[:120])
-        send(chat_id, "🈲 涉及未成年人的图像一律不允许。")
+        _media_guard_reject(uid, chat_id, "image_blocked", prompt)
         return
     icost = int((CFG.get("image") or {}).get("cost_tokens", 150000))
     used, free_n, remain = draw_quota(uid)
@@ -3437,9 +3466,7 @@ def handle_video(uid, chat_id, prompt, image_bytes=None, mime="image/jpeg"):
         send(chat_id, f"🎬 用法：/video 画面描述（回复图片=图生视频）\n今日免费视频剩余：{remain}/{free_n} 条（约 5 秒，1–3 分钟）")
         return
     if not _image_guard(prompt):
-        if policy_active(uid):
-            register_violation(uid, "video_minor", "minor_prompt", prompt[:120])
-        send(chat_id, "🈲 涉及未成年人的视频一律不允许。")
+        _media_guard_reject(uid, chat_id, "video_blocked", prompt)
         return
     vcfg = CFG.get("video") or {}
     if not vcfg.get("enabled", True):
@@ -3487,9 +3514,7 @@ def handle_edit(uid, chat_id, img_bytes, prompt):
         send(chat_id, f"🖼 用法：回复一张图并发送 /edit 修改描述\n今日免费P图剩余：{remain}/{free_n} 张")
         return
     if not _image_guard(prompt):
-        if policy_active(uid):
-            register_violation(uid, "edit_minor", "minor_prompt", prompt[:120])
-        send(chat_id, "🈲 涉及未成年人的图像修改一律不允许。")
+        _media_guard_reject(uid, chat_id, "edit_blocked", prompt)
         return
     icost = int((CFG.get("image") or {}).get("edit_cost_tokens", 100000))
     used, free_n, remain = edit_quota(uid)
