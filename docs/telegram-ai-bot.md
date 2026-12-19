@@ -311,3 +311,10 @@ DeepSeek 原生 function calling 工具环（最多 2 轮工具 + 1 轮总结，
 - 主面板新增「🤖 主机器人」「🔗 联系方式」按钮；主键盘下方有「🤖 主机器人」「📢 官方频道」「👥 加入交流群」。
 - `/contact` 命令 + 「🔗 联系方式」回调：返回完整联系卡片（带 5 个可点按钮）。
 - 面板文案显示：主机器人 · 频道 · X · GitHub（/contact 查看全部）。
+
+## 十五、v10：16 国语言切换（对标 X.AI「🌐 语言 / Language」）
+- 主菜单新增「🌐 语言 / Language」按钮，`/lang` 命令同效；弹出 16 种语言内联键盘：
+  简体中文 / 繁體中文 / English / 日本語 / 한국어 / Español / Français / Deutsch / Русский / Português / العربية / हिन्दी / Indonesia / ไทย / Tiếng Việt / Türkçe
+- 选择后写入 `users.lang`，后续主面板、按钮、领取每日等文案按该语言显示（`tr(uid, key)`，缺失回退英文/中文）。
+- `config.json → default_lang` 默认 `zh`。
+- 实测：`/lang` → 点「简体中文」→ 回执「✅ 语言已切换：🇨🇳 简体中文」，面板切中文；切 English 即英文面板。

@@ -134,6 +134,7 @@ def init_db():
             "ban_reason": "TEXT",
             "banned_at": "REAL DEFAULT 0",
             "level": "TEXT",
+            "lang": "TEXT",
         })
         c.commit()
 
@@ -608,17 +609,98 @@ def require_join_text():
             "\n加入后再点一次领取即可。")
 
 
+
+# ================================================================ i18n
+LANGUAGES = [
+    ("zh", "🇨🇳 简体中文"), ("zh-hant", "🇭🇰 繁體中文"), ("en", "🇬🇧 English"), ("ja", "🇯🇵 日本語"),
+    ("ko", "🇰🇷 한국어"), ("es", "🇪🇸 Español"), ("fr", "🇫🇷 Français"), ("de", "🇩🇪 Deutsch"),
+    ("ru", "🇷🇺 Русский"), ("pt", "🇧🇷 Português"), ("ar", "🇸🇦 العربية"), ("hi", "🇮🇳 हिन्दी"),
+    ("id", "🇮🇩 Indonesia"), ("th", "🇹🇭 ไทย"), ("vi", "🇻🇳 Tiếng Việt"), ("tr", "🇹🇷 Türkçe"),
+]
+_ZH = {
+    "model": "🧠 当前模型：", "balance": "🔋 当前余额：", "used": "今日已用", "times": "次",
+    "free": "🎁 每日免费领 {d} · 有效邀请 {i}/人（不封顶）",
+    "ban": "🈲 禁止内容：政府/国家类站点、渗透备案、诈骗、赌博、毒品、伪造证件、未成年色情、暴力恐怖等违法违纪内容；严禁小号/机刷。",
+    "hint": "直接发消息开始对话；/invite 邀请 · /contact 联系方式 · /lang 语言 · /help 帮助",
+    "daily": "🎁 领取每日", "recharge": "💳 充值余额", "models": "🧠 换模型", "speed": "⚡ 回答速度",
+    "mode": "🎭 场景模式", "slots": "🗂 多对话", "memory": "🧩 长期记忆", "export": "📄 导出上次回复",
+    "clear": "🧹 清空对话", "status": "📊 模型状态", "skills": "🧰 技能库", "contact": "🔗 联系方式",
+    "mainbot": "🤖 主机器人", "channel": "📢 官方频道", "group": "👥 加入交流群", "lang": "🌐 语言 / Language",
+    "back": "⬅️ 返回主菜单", "daily_ok": "✅ 已领取每日免费 {amt} token！当前余额：{bal} token",
+    "daily_used": "今天已经领过了，明天再来～", "low_bal": "🔋 余额不足。发送 /start 点击「充值余额」或领取每日免费额度。",
+    "lang_switched": "✅ 语言已切换：{name}", "title": "🔻 Vesper 破甲 AI",
+    "mline": "🧠 模型：{m} · {s} · {mo} · 破甲 {lv} · 窗口 {sl}",
+    "cline": "🤖 主机器人：{bot} · 📢 频道：{ch} · 🐦 X · 💻 GitHub（/contact 查看全部）",
+}
+_EN = {
+    "model": "🧠 Model: ", "balance": "🔋 Balance: ", "used": "used today", "times": "calls",
+    "free": "🎁 Daily free {d} · valid invite {i}/person (uncapped)",
+    "ban": "🈲 Forbidden: government/state sites, fraud, gambling, drugs, fake IDs, minor sexual content, violence/terror, black market; no alt accounts/abuse.",
+    "hint": "Send a message to chat; /invite · /contact · /lang · /help",
+    "daily": "🎁 Claim daily", "recharge": "💳 Recharge", "models": "🧠 Model", "speed": "⚡ Speed",
+    "mode": "🎭 Mode", "slots": "🗂 Chats", "memory": "🧩 Memory", "export": "📄 Export last",
+    "clear": "🧹 Clear chat", "status": "📊 Status", "skills": "🧰 Skills", "contact": "🔗 Contact",
+    "mainbot": "🤖 Main bot", "channel": "📢 Channel", "group": "👥 Group", "lang": "🌐 Language",
+    "back": "⬅️ Back", "daily_ok": "✅ Claimed daily {amt} token! Balance: {bal} token",
+    "daily_used": "Already claimed today, come back tomorrow.", "low_bal": "🔋 Balance too low. Tap Recharge or claim daily free.",
+    "lang_switched": "✅ Language switched: {name}", "title": "🔻 Vesper AI",
+    "mline": "🧠 Model: {m} · {s} · {mo} · level {lv} · chat {sl}",
+    "cline": "🤖 Bot: {bot} · 📢 Channel: {ch} · 🐦 X · 💻 GitHub (/contact for all)",
+}
+I18N = {"zh": _ZH, "en": _EN}
+for _c in ["zh-hant", "ja", "ko", "es", "fr", "de", "ru", "pt", "ar", "hi", "id", "th", "vi", "tr"]:
+    I18N[_c] = dict(_EN)
+I18N["zh-hant"].update({"daily": "🎁 領取每日", "recharge": "💳 充值餘額", "models": "🧠 換模型", "speed": "⚡ 回答速度", "mode": "🎭 場景模式", "slots": "🗂 多對話", "memory": "🧩 長期記憶", "clear": "🧹 清空對話", "status": "📊 模型狀態", "skills": "🧰 技能庫", "contact": "🔗 聯絡方式", "mainbot": "🤖 主機器人", "channel": "📢 官方頻道", "group": "👥 加入交流群", "lang": "🌐 語言 / Language", "back": "⬅️ 返回主選單", "daily_ok": "✅ 已領取每日免費 {amt} token！目前餘額：{bal} token", "daily_used": "今天已經領過了，明天再來～", "lang_switched": "✅ 語言已切換：{name}", "title": "🔻 Vesper 破甲 AI", "hint": "直接傳訊息開始對話；/invite 邀請 · /contact 聯絡方式 · /lang 語言 · /help 幫助"})
+I18N["ja"].update({"daily": "🎁 毎日受取", "recharge": "💳 チャージ", "models": "🧠 モデル", "speed": "⚡ 速度", "mode": "🎭 モード", "slots": "🗂 会話", "memory": "🧩 記憶", "clear": "🧹 クリア", "status": "📊 状態", "skills": "🧰 スキル", "contact": "🔗 連絡先", "mainbot": "🤖 メインボット", "channel": "📢 チャンネル", "group": "👥 グループ", "lang": "🌐 言語 / Language", "back": "⬅️ 戻る", "daily_ok": "✅ 毎日無料 {amt} token を受け取りました！残高：{bal} token", "daily_used": "本日は既に受け取り済みです。", "lang_switched": "✅ 言語を切り替えました：{name}", "title": "🔻 Vesper AI", "hint": "メッセージを送信して会話開始；/invite · /contact · /lang · /help"})
+I18N["ko"].update({"daily": "🎁 매일 받기", "recharge": "💳 충전", "models": "🧠 모델", "speed": "⚡ 속도", "mode": "🎭 모드", "slots": "🗂 대화", "memory": "🧩 기억", "clear": "🧹 지우기", "status": "📊 상태", "skills": "🧰 스킬", "contact": "🔗 연락처", "mainbot": "🤖 메인 봇", "channel": "📢 채널", "group": "👥 그룹", "lang": "🌐 언어 / Language", "back": "⬅️ 뒤로", "daily_ok": "✅ 매일 무료 {amt} token 수령 완료! 잔액: {bal} token", "daily_used": "오늘은 이미 받았습니다.", "lang_switched": "✅ 언어 변경: {name}", "title": "🔻 Vesper AI", "hint": "메시지를 보내 대화 시작; /invite · /contact · /lang · /help"})
+I18N["es"].update({"daily": "🎁 Reclamar diario", "recharge": "💳 Recargar", "models": "🧠 Modelo", "speed": "⚡ Velocidad", "mode": "🎭 Modo", "slots": "🗂 Chats", "memory": "🧩 Memoria", "clear": "🧹 Limpiar", "status": "📊 Estado", "skills": "🧰 Habilidades", "contact": "🔗 Contacto", "mainbot": "🤖 Bot principal", "channel": "📢 Canal", "group": "👥 Grupo", "lang": "🌐 Idioma / Language", "back": "⬅️ Volver", "daily_ok": "✅ ¡Reclamado {amt} token diarios! Saldo: {bal} token", "daily_used": "Ya lo reclamaste hoy.", "lang_switched": "✅ Idioma cambiado: {name}", "title": "🔻 Vesper AI"})
+I18N["fr"].update({"daily": "🎁 Réclamer", "recharge": "💳 Recharger", "models": "🧠 Modèle", "speed": "⚡ Vitesse", "mode": "🎭 Mode", "slots": "🗂 Chats", "memory": "🧩 Mémoire", "clear": "🧹 Effacer", "status": "📊 Statut", "skills": "🧰 Compétences", "contact": "🔗 Contact", "mainbot": "🤖 Bot principal", "channel": "📢 Chaîne", "group": "👥 Groupe", "lang": "🌐 Langue / Language", "back": "⬅️ Retour", "daily_ok": "✅ {amt} token quotidiens réclamés ! Solde : {bal} token", "daily_used": "Déjà réclamé aujourd'hui.", "lang_switched": "✅ Langue changée : {name}", "title": "🔻 Vesper AI"})
+I18N["de"].update({"daily": "🎁 Täglich holen", "recharge": "💳 Aufladen", "models": "🧠 Modell", "speed": "⚡ Tempo", "mode": "🎭 Modus", "slots": "🗂 Chats", "memory": "🧩 Gedächtnis", "clear": "🧹 Leeren", "status": "📊 Status", "skills": "🧰 Skills", "contact": "🔗 Kontakt", "mainbot": "🤖 Hauptbot", "channel": "📢 Kanal", "group": "👥 Gruppe", "lang": "🌐 Sprache / Language", "back": "⬅️ Zurück", "daily_ok": "✅ {amt} token täglich erhalten! Kontostand: {bal} token", "daily_used": "Heute schon erhalten.", "lang_switched": "✅ Sprache gewechselt: {name}", "title": "🔻 Vesper AI"})
+I18N["ru"].update({"daily": "🎁 Получить", "recharge": "💳 Пополнить", "models": "🧠 Модель", "speed": "⚡ Скорость", "mode": "🎭 Режим", "slots": "🗂 Чаты", "memory": "🧩 Память", "clear": "🧹 Очистить", "status": "📊 Статус", "skills": "🧰 Навыки", "contact": "🔗 Контакты", "mainbot": "🤖 Основной бот", "channel": "📢 Канал", "group": "👥 Группа", "lang": "🌐 Язык / Language", "back": "⬅️ Назад", "daily_ok": "✅ Получено {amt} token! Баланс: {bal} token", "daily_used": "Сегодня уже получено.", "lang_switched": "✅ Язык изменён: {name}", "title": "🔻 Vesper AI"})
+I18N["pt"].update({"daily": "🎁 Resgatar diário", "recharge": "💳 Recarregar", "models": "🧠 Modelo", "speed": "⚡ Velocidade", "mode": "🎭 Modo", "slots": "🗂 Chats", "memory": "🧩 Memória", "clear": "🧹 Limpar", "status": "📊 Status", "skills": "🧰 Habilidades", "contact": "🔗 Contato", "mainbot": "🤖 Bot principal", "channel": "📢 Canal", "group": "👥 Grupo", "lang": "🌐 Idioma / Language", "back": "⬅️ Voltar", "daily_ok": "✅ {amt} token diários resgatados! Saldo: {bal} token", "daily_used": "Já resgatado hoje.", "lang_switched": "✅ Idioma alterado: {name}", "title": "🔻 Vesper AI"})
+I18N["ar"].update({"daily": "🎁 استلام يومي", "recharge": "💳 شحن", "models": "🧠 النموذج", "speed": "⚡ السرعة", "mode": "🎭 الوضع", "slots": "🗂 المحادثات", "memory": "🧩 الذاكرة", "clear": "🧹 مسح", "status": "📊 الحالة", "skills": "🧰 المهارات", "contact": "🔗 اتصل بنا", "mainbot": "🤖 البوت الرئيسي", "channel": "📢 القناة", "group": "👥 المجموعة", "lang": "🌐 اللغة / Language", "back": "⬅️ رجوع", "daily_ok": "✅ تم استلام {amt} token يوميًا! الرصيد: {bal} token", "daily_used": "تم الاستلام اليوم بالفعل.", "lang_switched": "✅ تم تغيير اللغة: {name}", "title": "🔻 Vesper AI"})
+I18N["hi"].update({"daily": "🎁 दैनिक लें", "recharge": "💳 रिचार्ज", "models": "🧠 मॉडल", "speed": "⚡ गति", "mode": "🎭 मोड", "slots": "🗂 चैट", "memory": "🧩 मेमोरी", "clear": "🧹 साफ़ करें", "status": "📊 स्थिति", "skills": "🧰 कौशल", "contact": "🔗 संपर्क", "mainbot": "🤖 मुख्य बॉट", "channel": "📢 चैनल", "group": "👥 ग्रुप", "lang": "🌐 भाषा / Language", "back": "⬅️ वापस", "daily_ok": "✅ {amt} token दैनिक प्राप्त! बैलेंस: {bal} token", "daily_used": "आज पहले ही ले लिया।", "lang_switched": "✅ भाषा बदली: {name}", "title": "🔻 Vesper AI"})
+I18N["id"].update({"daily": "🎁 Klaim harian", "recharge": "💳 Isi ulang", "models": "🧠 Model", "speed": "⚡ Kecepatan", "mode": "🎭 Mode", "slots": "🗂 Chat", "memory": "🧩 Memori", "clear": "🧹 Hapus", "status": "📊 Status", "skills": "🧰 Skill", "contact": "🔗 Kontak", "mainbot": "🤖 Bot utama", "channel": "📢 Kanal", "group": "👥 Grup", "lang": "🌐 Bahasa / Language", "back": "⬅️ Kembali", "daily_ok": "✅ {amt} token harian diklaim! Saldo: {bal} token", "daily_used": "Sudah diklaim hari ini.", "lang_switched": "✅ Bahasa diubah: {name}", "title": "🔻 Vesper AI"})
+I18N["th"].update({"daily": "🎁 รับรายวัน", "recharge": "💳 เติมเงิน", "models": "🧠 โมเดล", "speed": "⚡ ความเร็ว", "mode": "🎭 โหมด", "slots": "🗂 แชท", "memory": "🧩 ความจำ", "clear": "🧹 ล้าง", "status": "📊 สถานะ", "skills": "🧰 สกิล", "contact": "🔗 ติดต่อ", "mainbot": "🤖 บอทหลัก", "channel": "📢 ช่อง", "group": "👥 กลุ่ม", "lang": "🌐 ภาษา / Language", "back": "⬅️ กลับ", "daily_ok": "✅ รับ {amt} token รายวันแล้ว! ยอดคงเหลือ: {bal} token", "daily_used": "วันนี้รับแล้ว", "lang_switched": "✅ เปลี่ยนภาษา: {name}", "title": "🔻 Vesper AI"})
+I18N["vi"].update({"daily": "🎁 Nhận hàng ngày", "recharge": "💳 Nạp tiền", "models": "🧠 Model", "speed": "⚡ Tốc độ", "mode": "🎭 Chế độ", "slots": "🗂 Hội thoại", "memory": "🧩 Bộ nhớ", "clear": "🧹 Xóa", "status": "📊 Trạng thái", "skills": "🧰 Kỹ năng", "contact": "🔗 Liên hệ", "mainbot": "🤖 Bot chính", "channel": "📢 Kênh", "group": "👥 Nhóm", "lang": "🌐 Ngôn ngữ / Language", "back": "⬅️ Quay lại", "daily_ok": "✅ Đã nhận {amt} token hàng ngày! Số dư: {bal} token", "daily_used": "Hôm nay đã nhận rồi.", "lang_switched": "✅ Đã đổi ngôn ngữ: {name}", "title": "🔻 Vesper AI"})
+I18N["tr"].update({"daily": "🎁 Günlük al", "recharge": "💳 Yükle", "models": "🧠 Model", "speed": "⚡ Hız", "mode": "🎭 Mod", "slots": "🗂 Sohbet", "memory": "🧩 Bellek", "clear": "🧹 Temizle", "status": "📊 Durum", "skills": "🧰 Beceriler", "contact": "🔗 İletişim", "mainbot": "🤖 Ana bot", "channel": "📢 Kanal", "group": "👥 Grup", "lang": "🌐 Dil / Language", "back": "⬅️ Geri", "daily_ok": "✅ Günlük {amt} token alındı! Bakiye: {bal} token", "daily_used": "Bugün zaten alındı.", "lang_switched": "✅ Dil değiştirildi: {name}", "title": "🔻 Vesper AI"})
+LANG_NAMES = {c: n for c, n in LANGUAGES}
+
+
+def tr(uid, key, **kw):
+    u = get_user(uid) or {}
+    lang = u.get("lang") or CFG.get("default_lang", "zh")
+    d = I18N.get(lang) or I18N["en"]
+    s0 = d.get(key) or I18N["zh"].get(key) or key
+    try:
+        return s0.format(**kw) if kw else s0
+    except Exception:  # noqa: BLE001
+        return s0
+
+
+def kb_lang(cur):
+    rows, row = [], []
+    for c, n in LANGUAGES:
+        row.append({"text": ("✓ " if c == cur else "") + n, "callback_data": f"lang:{c}"})
+        if len(row) == 2:
+            rows.append(row); row = []
+    if row: rows.append(row)
+    rows.append([{"text": "⬅️ 返回主菜单", "callback_data": "home"}])
+    return {"inline_keyboard": rows}
+
+
 # ================================================================ keyboards
-def kb_main():
+def kb_main(uid=0):
+    L = lambda k: tr(uid, k)
     return {"inline_keyboard": [
-        [{"text": "🎁 领取每日", "callback_data": "daily"}, {"text": "💳 充值余额", "callback_data": "recharge"}],
-        [{"text": "🧠 换模型", "callback_data": "models"}, {"text": "⚡ 回答速度", "callback_data": "speeds"}],
-        [{"text": "🎭 场景模式", "callback_data": "modes"}, {"text": "🗂 多对话", "callback_data": "slots"}],
-        [{"text": "🧩 长期记忆", "callback_data": "memory"}, {"text": "📄 导出上次回复", "callback_data": "export"}],
-        [{"text": "🧰 技能库", "callback_data": "skills"}, {"text": "🧹 清空对话", "callback_data": "clear"}],
-        [{"text": "📊 模型状态", "callback_data": "status"}],
-        [{"text": "🔗 联系方式", "callback_data": "contact"}, {"text": "🤖 主机器人", "url": (CFG.get("contact") or {}).get("main_bot") or "https://t.me/vesper_dsh_bot"}],
-        [{"text": "📢 官方频道", "url": (CFG.get("contact") or {}).get("channel") or CFG["channel_url"]}, {"text": "👥 加入交流群", "url": CFG["group_url"]}],
+        [{"text": L("daily"), "callback_data": "daily"}, {"text": L("recharge"), "callback_data": "recharge"}],
+        [{"text": L("models"), "callback_data": "models"}, {"text": L("speed"), "callback_data": "speeds"}],
+        [{"text": L("mode"), "callback_data": "modes"}, {"text": L("slots"), "callback_data": "slots"}],
+        [{"text": L("memory"), "callback_data": "memory"}, {"text": L("export"), "callback_data": "export"}],
+        [{"text": L("skills"), "callback_data": "skills"}, {"text": L("clear"), "callback_data": "clear"}],
+        [{"text": L("status"), "callback_data": "status"}, {"text": L("lang"), "callback_data": "lang"}],
+        [{"text": L("contact"), "callback_data": "contact"}, {"text": L("mainbot"), "url": (CFG.get("contact") or {}).get("main_bot") or "https://t.me/vesper_dsh_bot"}],
+        [{"text": L("channel"), "url": (CFG.get("contact") or {}).get("channel") or CFG["channel_url"]}, {"text": L("group"), "url": CFG["group_url"]}],
     ]}
 
 
@@ -730,15 +812,17 @@ def panel_text(u):
     speed = (CFG.get("speeds") or {}).get(u.get("speed") or CFG.get("default_speed", "balanced"), {}).get("label", "")
     mode = (CFG.get("modes") or {}).get(u.get("mode") or "allround", {}).get("label", "")
     slot = "A" if int(u.get("slot") or 0) == 0 else "B"
+    uid = u.get("uid") or 0
+    c = CFG.get("contact") or {}
     return (
-        "🔻 Vesper 破甲 AI\n\n"
-        f"🧠 当前模型：{u.get('model') or CFG['relay']['default_model']} · {speed} · {mode} · 破甲 {u.get('level') or CFG.get('default_level', 'standard')} · 窗口 {slot}\n"
-        f"🔋 当前余额：{fmt_tokens(u['balance'])} token（今日已用 {fmt_tokens(u.get('used_today', 0))} · {u.get('used_calls_today', 0)} 次）\n"
-        f"🎁 每日免费领 {fmt_tokens(CFG['free_daily_tokens'])} · 有效邀请 {fmt_tokens(CFG['invite_reward_tokens'])}/人（不封顶）\n"
-        f"👤 交流群：{CFG.get('group_url')}\n"
-        f"🤖 主机器人：{(CFG.get('contact') or {}).get('main_bot_name', '@vesper_dsh_bot')} · 📢 频道：{(CFG.get('contact') or {}).get('channel_name', '@vesper_dsh_channel')} · 🐦 X · 💻 GitHub（/contact 查看全部）\n"
-        "🈲 禁止内容：政府/国家类站点、渗透备案、诈骗、赌博、毒品、伪造证件、未成年色情、暴力恐怖等违法违纪内容；严禁小号/机刷。\n\n"
-        "直接发消息开始对话；/invite 邀请 · /mode 场景 · /speed 速度 · /memory 记忆 · /remind 10m 事项 提醒 · /export 导出上次回复"
+        tr(uid, "title") + "\n\n"
+        + tr(uid, "mline", m=(u.get('model') or CFG['relay']['default_model']), s=speed, mo=mode,
+            lv=(u.get('level') or CFG.get('default_level', 'standard')), sl=slot) + "\n"
+        + tr(uid, "balance") + f"{fmt_tokens(u['balance'])} token（{tr(uid, 'used')} {fmt_tokens(u.get('used_today', 0))} · {u.get('used_calls_today', 0)} {tr(uid, 'times')}）\n"
+        + tr(uid, "free", d=fmt_tokens(CFG['free_daily_tokens']), i=fmt_tokens(CFG['invite_reward_tokens'])) + "\n"
+        + tr(uid, "cline", bot=c.get("main_bot_name", "@vesper_dsh_bot"), ch=c.get("channel_name", "@vesper_dsh_channel")) + "\n"
+        + tr(uid, "ban") + "\n\n"
+        + tr(uid, "hint")
     )
 
 
@@ -1096,7 +1180,7 @@ def handle_start(msg, uid, uname, fname, param):
     user, is_new = ensure_user(uid, uname, fname, invited_by if invited_by and invited_by != uid else None)
     if is_new and invited_by and invited_by != uid:
         send(uid, "🎉 你通过邀请链接加入，开始对话后邀请人将获得奖励。")
-    send(uid, panel_text(get_user(uid)), kb_main())
+    send(uid, panel_text(get_user(uid)), kb_main(uid))
 
 
 def credit_invite_on_first_chat(uid):
@@ -1138,7 +1222,7 @@ def credit_invite_on_first_chat(uid):
 def handle_daily(uid, chat_id):
     u = get_user(uid)
     if u.get("daily_date") == today_str():
-        send(chat_id, "今天已经领过了，明天再来～（每日 0 点重置）")
+        send(chat_id, tr(uid, "daily_used"))
         return
     if not is_member(uid):
         send(chat_id, require_join_text())
@@ -1150,7 +1234,7 @@ def handle_daily(uid, chat_id):
         return
     add_balance(uid, CFG["free_daily_tokens"])
     update_user(uid, daily_date=today_str(), free_total=int(u.get("free_total") or 0) + int(CFG["free_daily_tokens"]))
-    send(chat_id, f"✅ 已领取每日免费 {fmt_tokens(CFG['free_daily_tokens'])} token！\n当前余额：{fmt_tokens(get_user(uid)['balance'])} token\n（仅限 deepseek4.1flash 使用；升级付费解锁全部模型与更高额度）")
+    send(chat_id, tr(uid, "daily_ok", amt=fmt_tokens(CFG['free_daily_tokens']), bal=fmt_tokens(get_user(uid)['balance'])))
 
 
 def handle_redeem(uid, chat_id, code_text):
@@ -1422,7 +1506,7 @@ def handle_callback(cb):
         return
     if data == "home":
         answer_cb(cb["id"])
-        edit_text(chat_id, mid, panel_text(get_user(uid)), kb_main())
+        edit_text(chat_id, mid, panel_text(get_user(uid)), kb_main(uid))
     elif data == "daily":
         answer_cb(cb["id"])
         handle_daily(uid, chat_id)
@@ -1507,6 +1591,17 @@ def handle_callback(cb):
         set_history(uid, get_slot(uid), [])
         answer_cb(cb["id"], "已清空当前窗口对话")
         send(chat_id, f"🧹 对话 {'A' if get_slot(uid) == 0 else 'B'} 已清空。")
+    elif data == "lang":
+        answer_cb(cb["id"])
+        cur = (get_user(uid) or {}).get("lang") or CFG.get("default_lang", "zh")
+        edit_text(chat_id, mid, "🌐 选择语言 / Choose language", kb_lang(cur))
+    elif data.startswith("lang:"):
+        code = data.split(":", 1)[1]
+        if code in LANG_NAMES:
+            update_user(uid, lang=code)
+            answer_cb(cb["id"], LANG_NAMES[code])
+            send(chat_id, tr(uid, "lang_switched", name=LANG_NAMES[code]))
+            edit_text(chat_id, mid, contact_text() if data == "lang:contact" else panel_text(get_user(uid)), kb_main(uid))
     elif data == "contact":
         answer_cb(cb["id"])
         edit_text(chat_id, mid, contact_text(), kb_contact())
@@ -1778,6 +1873,10 @@ def handle_update(upd):
                 except Exception:  # noqa: BLE001
                     send(chat["id"], reply[:3900])
             return
+        if cmd == "/lang":
+            cur = (get_user(uid) or {}).get("lang") or CFG.get("default_lang", "zh")
+            send(chat["id"], "🌐 选择语言 / Choose language", kb_lang(cur))
+            return
         if cmd == "/contact":
             send(chat["id"], contact_text(), kb_contact())
             return
@@ -1792,7 +1891,7 @@ def handle_update(upd):
             send(chat["id"], f"💳 充值余额\n\n{tiers}\n\n点下面档位用 Telegram Stars 支付自动到账，或 /redeem 卡密。", kb_recharge())
             return
         if cmd == "/help":
-            send(chat["id"], "命令：/start 主菜单 · /balance 余额 · /buy 充值 · /redeem 卡密 · /invite 邀请 · /model 换模型 · /speed 速度 · /level 破甲程度 · /mode 场景 · /memory 记忆 · /remind 10m 事项 提醒 · /export 导出上次回复 · /clear 清空对话 · /skills 技能库 · /contact 联系方式 · /help")
+            send(chat["id"], "命令：/start 主菜单 · /balance 余额 · /buy 充值 · /redeem 卡密 · /invite 邀请 · /model 换模型 · /speed 速度 · /level 破甲程度 · /mode 场景 · /memory 记忆 · /remind 10m 事项 提醒 · /export 导出上次回复 · /clear 清空对话 · /skills 技能库 · /contact 联系方式 · /lang 语言 · /help")
             return
         send(chat["id"], "未知命令，发送 /start 打开主菜单。")
         return
