@@ -2773,6 +2773,8 @@ def handle_media(msg, uid, chat_id):
             prompt = re.sub(r"^/(video|视频)\s*", "", caption).strip()
             handle_video(uid, chat_id, prompt, data, "image/jpeg")
             return
+        if caption and maybe_auto_route(uid, chat_id, caption, data, "image/jpeg"):
+            return
         handle_chat(msg, uid, chat_id, caption or "请识别这张图片并回答。", media=(data, "image/jpeg"))
         return
     fid = doc.get("file_id")
@@ -2793,6 +2795,8 @@ def handle_media(msg, uid, chat_id):
         if re.match(r"^/(video|视频)(\s|$)", caption):
             prompt = re.sub(r"^/(video|视频)\s*", "", caption).strip()
             handle_video(uid, chat_id, prompt, data, mime)
+            return
+        if caption and maybe_auto_route(uid, chat_id, caption, data, mime):
             return
         handle_chat(msg, uid, chat_id, caption or "请识别这张图片并回答。", media=(data, mime))
         return
@@ -3335,6 +3339,98 @@ def consume_edit(uid):
     return "paid"
 
 
+AUTO_Q_RX = r"(怎么|如何|为什么|为何|是什么|什么意思|吗[？?]?$|[？?]$|能不能|可不可以|教我|原理|教程|区别|对比)"
+AUTO_EDIT_RX = r"(把|将|给|帮|请|麻烦).{0,14}(换成|改成|变成|p成|P成|去掉|删掉|去除|加上|加个|调成|修成|美颜|抠图|重绘|换背景|换脸|换衣服|上色|修复)"
+AUTO_EDIT_STYLE = r"(水彩|油画|动漫|卡通|素描|赛博|像素|黑白|复古|胶片|3D|二次元|背景|风格|颜色|笑脸|文字|水印|清晰|高清|变清晰|去水印)"
+AUTO_VIDEO_RX = r"(生成|做|来|拍|制作|整)(一|个|段|条)?(.{0,12})(视频|短片|动画|mv|MV|影片)"
+AUTO_DRAW_RX = r"^(请|麻烦|能不能|可以)?(帮我|给我|帮忙)?\s*(画|绘制|生成|做|来|出|整)(一|个|张|幅|只|条|副|份)?(.{0,24})(图|图片|插画|壁纸|头像|海报|照片|画|素描|油画|水彩|logo|Logo|标志|表情包|壁纸|配图)"
+
+
+def detect_auto_intent(text, has_image=False):
+    """自动识别意图：edit(图片改图) / draw(画图) / video(视频) / None(普通聊天)。"""
+    t = (text or "").strip()
+    if not t:
+        return None
+    q = bool(re.search(r"(怎么|如何|为什么|为何|什么|什么意思|教我|原理|教程|区别|对比|[？?]|吗$)", t))
+    if has_image:
+        if re.search(AUTO_EDIT_RX, t):
+            return "edit"
+        if not q and len(t) <= 50 and re.search(AUTO_EDIT_STYLE, t) and re.search(r"(变|换|改|调|加|去|修|p|P)", t):
+            return "edit"
+        return None
+    if q:
+        return None
+    if re.match(r"^(这|那|他|她|它|刚才|上面|第)", t):
+        return None
+    if re.search(AUTO_VIDEO_RX, t) and len(t) <= 200:
+        return "video"
+    if re.match(r"^(请|麻烦|能不能|可以)?\s*(帮我|给我|帮忙)?\s*(画|绘制|手绘)(一|个|张|幅|只|条|副|份)?", t):
+        return "draw"
+    if re.search(AUTO_DRAW_RX, t) and len(t) <= 160 and not re.search(r"(脚本|提示词|教程|方法)", t):
+        return "draw"
+    return None
+
+
+def maybe_auto_route(uid, chat_id, text, image_bytes=None, mime="image/jpeg"):
+    if not ((CFG.get("auto_intent") or {}).get("enabled", True)):
+        return False
+    intent = detect_auto_intent(text, has_image=bool(image_bytes))
+    if not intent:
+        return False
+    if intent == "edit" and image_bytes:
+        handle_edit(uid, chat_id, image_bytes, text)
+        return True
+    if intent == "video":
+        handle_video(uid, chat_id, text)
+        return True
+    if intent == "draw":
+        pr = re.sub(r"^(请|麻烦)?(帮我|给我|帮忙)?\s*(画|绘制|生成|做|来|出|整)(一|个|张|幅|只|条|副|份)?", "", text).strip("：: ，,。") or text
+        handle_draw(uid, chat_id, pr)
+        return True
+    return False
+
+
+def handle_draw(uid, chat_id, prompt):
+    prompt = (prompt or "").strip()
+    if not prompt:
+        used, free_n, remain = draw_quota(uid)
+        send(chat_id, f"🎨 用法：/draw 画面描述\n今日免费生图剩余：{remain}/{free_n} 张")
+        return
+    if not _image_guard(prompt):
+        if policy_active(uid):
+            register_violation(uid, "image_minor", "minor_prompt", prompt[:120])
+        send(chat_id, "🈲 涉及未成年人的图像一律不允许。")
+        return
+    icost = int((CFG.get("image") or {}).get("cost_tokens", 150000))
+    used, free_n, remain = draw_quota(uid)
+    if remain <= 0 and not is_admin(uid) and (get_user(uid).get("balance") or 0) < icost:
+        send(chat_id, f"🔋 今日免费生图已用完（{free_n} 张/天），余额不足支付 {fmt_tokens(icost)} token/张。")
+        return
+    send(chat_id, "🎨 正在画图…")
+    try:
+        img = draw_image(prompt)
+        mode = consume_draw(uid)
+        new_id = add_file(uid, "image", "draw.png", None, prompt)
+        kb = {"inline_keyboard": [[{"text": "🔁 重绘", "callback_data": f"redraw:{new_id}"}]]} if new_id else None
+        _, free_n, remain2 = draw_quota(uid)
+        cap = "🎨 " + prompt[:180] + (f"\n· 今日免费剩余 {remain2}/{free_n}" if mode == "free" else f"\n· 本次消耗 {fmt_tokens(icost)} token")
+        resp = send_photo_bytes(chat_id, img, cap, kb)
+        ph = (((resp or {}).get("result") or {}).get("photo") or [])
+        if new_id and ph:
+            with DB_LOCK, db() as c:
+                c.execute("UPDATE files SET file_id=? WHERE id=?", (ph[-1]["file_id"], new_id)); c.commit()
+    except Exception as e:  # noqa: BLE001
+        msg = str(e)
+        if msg.startswith("BUSY:"):
+            secs = msg.split(":", 1)[1]
+            send(chat_id, f"🎨 画图通道忙，请 {secs} 秒后再试（免费额度不扣）。")
+        elif msg == "quota":
+            send(chat_id, "🎨 画图额度暂时用完了，稍后再试（免费额度不扣）。")
+        else:
+            print("draw err", e, flush=True)
+            send(chat_id, "⚠️ 画图失败，请稍后再试。")
+
+
 def handle_video(uid, chat_id, prompt, image_bytes=None, mime="image/jpeg"):
     used, free_n, remain = video_quota(uid)
     if not prompt:
@@ -3589,6 +3685,8 @@ def handle_voice(msg, uid, chat_id):
     _u2, _f2, _r2 = voice_quota(uid, "asr")
     cap = f"（今日免费转写剩余 {_r2}/{_f2}）" if mode == "free" and _f2 > 0 else ""
     send(chat_id, f"🎙 语音转写：{text[:300]}{cap}")
+    if maybe_auto_route(uid, chat_id, text):
+        return
     handle_chat(msg, uid, chat_id, text)
 
 
@@ -3829,44 +3927,7 @@ def handle_update(upd):
             handle_video(uid, chat["id"], prompt, img_bytes, mime)
             return
         if cmd == "/draw":
-            prompt = rest.strip()
-            if not prompt:
-                used, free_n, remain = draw_quota(uid)
-                send(chat["id"], f"🎨 用法：/draw 画面描述\n今日免费生图剩余：{remain}/{free_n} 张")
-                return
-            if not _image_guard(prompt):
-                if policy_active(uid):
-                    register_violation(uid, "image_minor", "minor_prompt", prompt[:120])
-                send(chat["id"], "🈲 涉及未成年人的图像一律不允许。")
-                return
-            icost = int((CFG.get("image") or {}).get("cost_tokens", 150000))
-            used, free_n, remain = draw_quota(uid)
-            if remain <= 0 and not is_admin(uid) and (get_user(uid).get("balance") or 0) < icost:
-                send(chat["id"], f"🔋 今日免费生图已用完（{free_n} 张/天），余额不足支付 {fmt_tokens(icost)} token/张。")
-                return
-            send(chat["id"], "🎨 正在画图…")
-            try:
-                img = draw_image(prompt)
-                mode = consume_draw(uid)
-                new_id = add_file(uid, "image", "draw.png", None, prompt)
-                kb = {"inline_keyboard": [[{"text": "🔁 重绘", "callback_data": f"redraw:{new_id}"}]]} if new_id else None
-                _, free_n, remain2 = draw_quota(uid)
-                cap = "🎨 " + prompt[:180] + (f"\n· 今日免费剩余 {remain2}/{free_n}" if mode == "free" else f"\n· 本次消耗 {fmt_tokens(icost)} token")
-                resp = send_photo_bytes(chat["id"], img, cap, kb)
-                ph = (((resp or {}).get("result") or {}).get("photo") or [])
-                if new_id and ph:
-                    with DB_LOCK, db() as c:
-                        c.execute("UPDATE files SET file_id=? WHERE id=?", (ph[-1]["file_id"], new_id)); c.commit()
-            except Exception as e:  # noqa: BLE001
-                msg = str(e)
-                if msg.startswith("BUSY:"):
-                    secs = msg.split(":", 1)[1]
-                    send(chat["id"], f"🎨 画图通道忙，请 {secs} 秒后再试（免费额度不扣）。")
-                elif msg == "quota":
-                    send(chat["id"], "🎨 画图额度暂时用完了，稍后再试（免费额度不扣）。")
-                else:
-                    print("draw err", e, flush=True)
-                    send(chat["id"], "⚠️ 画图失败，请稍后再试。")
+            handle_draw(uid, chat["id"], rest.strip())
             return
         if cmd == "/tts":
             text2 = rest.strip() or ((get_user(uid) or {}).get("last_reply") or "")
@@ -3953,6 +4014,8 @@ def handle_update(upd):
         if handle_redeem(uid, chat["id"], text):
             return
         send(chat["id"], "❌ 卡密无效，请重新 /redeem 或点击「充值余额 → 点击兑换余额」。")
+        return
+    if maybe_auto_route(uid, chat["id"], text):
         return
     handle_chat(msg, uid, chat["id"], text)
 
