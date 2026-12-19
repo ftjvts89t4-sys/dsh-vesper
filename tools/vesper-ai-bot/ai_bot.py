@@ -3049,42 +3049,57 @@ def _video_agnes(prompt, seconds=5):
     if not key:
         raise RuntimeError("agnes_unconfigured")
     base = (ap.get("api_base") or "https://apihub.agnes-ai.com/v1").rstrip("/")
-    fps = int(ap.get("frame_rate", 24))
-    payload = {"model": ap.get("model") or "agnes-video-v2.0", "prompt": prompt[:800], "width": int(ap.get("width", 768)),
-               "height": int(ap.get("height", 768)), "num_frames": max(24, int(seconds * fps)), "frame_rate": fps}
-    body = json.dumps(payload).encode()
-    req = urllib.request.Request(base + "/videos", data=body, headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"})
-    with _make_opener().open(req, timeout=60) as r:
-        d = json.loads(r.read().decode("utf-8", "ignore"))
-    task_id = d.get("id") or d.get("task_id")
+    hub = base.rsplit("/v1", 1)[0]
+    sec = max(4, min(12, int(seconds or 5)))
+    low = (prompt or "").lower()
+    if any(k in low for k in ("竖", "portrait", "9:16", "手机")):
+        ratio = "9:16"
+    elif any(k in low for k in ("方", "square", "1:1")):
+        ratio = "1:1"
+    else:
+        ratio = "16:9"
+    payload = {"model": ap.get("model") or "agnes-video-2.5-flash", "prompt": prompt[:1500], "seconds": str(sec),
+               "mode": "text", "size": "720P", "aspect_ratio": ratio, "n": 1, "seed": secrets.randbelow(10**9)}
+    req = urllib.request.Request(base + "/videos", data=json.dumps(payload).encode(),
+                                 headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"})
+    try:
+        with _make_opener().open(req, timeout=60) as r:
+            d = json.loads(r.read().decode("utf-8", "ignore"))
+    except urllib.error.HTTPError as e:
+        body = ""
+        try:
+            body = e.read().decode("utf-8", "ignore")
+        except Exception:  # noqa: BLE001
+            pass
+        if e.code in (429, 503) or "queue" in body.lower():
+            raise RuntimeError("BUSY:30")
+        raise RuntimeError("agnes create %s %s" % (e.code, body[:100]))
+    task_id = d.get("task_id") or d.get("id")
     video_id = d.get("video_id")
     if not task_id and not video_id:
         raise RuntimeError("agnes no task: " + str(d)[:120])
-    deadline = time.time() + int(vcfg.get("timeout_seconds", 300))
+    deadline = time.time() + int(vcfg.get("timeout_seconds", 360))
+    time.sleep(4)
     while time.time() < deadline:
-        time.sleep(4)
-        if video_id:
-            hub = base.rsplit("/v1", 1)[0]
-            url = f"{hub}/agnesapi?video_id={video_id}"
-        else:
-            url = f"{base}/videos/{task_id}"
+        url = f"{hub}/agnesapi?video_id={video_id}" if video_id else f"{base}/videos/{task_id}"
         rq = urllib.request.Request(url, headers={"Authorization": "Bearer " + key})
         try:
             with _make_opener().open(rq, timeout=60) as r2:
                 st = json.loads(r2.read().decode("utf-8", "ignore"))
         except Exception as e:  # noqa: BLE001
-            print("agnes poll err", e, flush=True)
-            continue
+            print("agnes poll err", str(e)[:80], flush=True)
+            time.sleep(5); continue
         status = str(st.get("status") or "").lower()
         if status == "completed":
-            vurl = st.get("remixed_from_video_id") or st.get("video_url")
+            vurl = st.get("url") or st.get("video_url") or st.get("remixed_from_video_id")
             if not vurl:
                 raise RuntimeError("agnes completed without url")
             rq2 = urllib.request.Request(vurl, headers={"User-Agent": _UA})
             with _make_opener().open(rq2, timeout=180) as r3:
-                return r3.read(40 * 1024 * 1024)
+                return r3.read(60 * 1024 * 1024)
         if status == "failed":
             raise RuntimeError("agnes failed: " + str(st.get("error") or "")[:120])
+        time.sleep(4)
     raise RuntimeError("agnes timeout")
 
 
@@ -3425,7 +3440,9 @@ def handle_update(upd):
                     send(chat["id"], "⚠️ 视频发送失败。")
             except Exception as e:  # noqa: BLE001
                 emsg = str(e)
-                if "unconfigured" in emsg or "unavailable" in emsg:
+                if emsg.startswith("BUSY:"):
+                    send(chat["id"], f"🎬 视频队列满了，请 {emsg.split(':',1)[1]} 秒后再试（未扣费）。")
+                elif "unconfigured" in emsg or "unavailable" in emsg:
                     send(chat["id"], "⚠️ 视频通道暂时不可用，请稍后再试。")
                 elif "Payment Required" in emsg or "402" in emsg or "paid balance" in emsg:
                     send(chat["id"], "⚠️ 视频通道额度已用完，请稍后再试。")

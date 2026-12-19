@@ -565,3 +565,11 @@ DeepSeek 原生 function calling 工具环（最多 2 轮工具 + 1 轮总结，
 - 计费：每日免费视频 免费 1 条 / 付费 3 条（`video.free_daily` / `paid.video_free_daily`）；超出 **150 万 token/条**（≈¥10，会员额度可抵扣，否则扣余额）；管理员免费。
 - 发送：sendVideo（失败则 sendDocument）；发完失败不扣费（先成功后计费）。
 - 实测：无 key 时提示“视频通道额度已用完”；mock 视频：第 1 条免费（剩余 0/1），第 2 条扣 150 万 token。
+
+## 三十八、v33：Agnes 视频 key 接入 + 2.5-flash 正确协议
+- 已写入 `config.json → video.providers.agnes.api_key`（600 权限）。
+- 实测 Agnes 可用模型为 `agnes-video-2.5-flash`（v2.0 返回 500 不可用）；正确请求体：
+  `{model:"agnes-video-2.5-flash", prompt, seconds:"4-12"(字符串), mode:"text", size:"720P", aspect_ratio:"16:9|9:16|1:1", n:1, seed}`
+- 轮询：`GET https://apihub.agnes-ai.com/agnesapi?video_id=...`（Bearer），状态 completed → 取 `url` 下载 mp4。
+- 当前 Agnes 返回 `503 video_queue_full`（服务端队列满），已处理为「🎬 视频队列满了，请 N 秒后再试（未扣费）」；队列恢复后自动可用。
+- 按提示词自动选比例：含 竖/portrait/9:16 → 9:16；方/square/1:1 → 1:1；否则 16:9。
