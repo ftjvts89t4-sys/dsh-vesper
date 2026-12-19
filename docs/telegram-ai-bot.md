@@ -425,3 +425,10 @@ DeepSeek 原生 function calling 工具环（最多 2 轮工具 + 1 轮总结，
 - 每日上限 10 人、终身 100 万 token、阶梯奖励（10/20/30/50/70/100 人）仅在真发奖时计次。
 - 奖励额度：邀请 3 万 token/人、每日免费 3 万 token（降本）。
 - 用户侧文案只说「好友开始使用后奖励自动到账」，不暴露阈值与 held 逻辑。
+
+## 二十二、v17：生图 /draw 接免费网关（零成本赚差价）+ 单实例锁
+- **/draw 现在直接可用**：后端改用免费生图网关 `https://image.pollinations.ai/prompt/`（GET，1024×1024 JPEG，无需 API key/付款），失败时才回退 OpenRouter（可选）。
+- 实测：`/draw 赛博朋克柴犬 戴墨镜 霓虹` → 19:28 返回图片 + 「🔁 重绘」按钮。
+- 成本：对用户仍按 150,000 token/张 扣费（约 1 元），后端零成本 → 全部是毛利；回复与界面不显示生图渠道/来源，只显示生成结果。
+- 新增单实例锁：`bot.pid`，新实例启动后会写 pid，旧实例下一轮检测到 pid 变化自动退出（解决历史残留进程抢消息导致的行为不一致）。
+- 配置：`config.json → image`：`pollinations_url`、`width`、`height`、`cost_tokens`、`model`(openrouter fallback)。

@@ -2565,8 +2565,23 @@ def files_kb(uid):
 
 
 def draw_image(prompt):
+    """生图：先用免费网关（pollinations），失败再用配置的备用渠道；对用户不暴露渠道。"""
     icfg = CFG.get("image") or {}
-    if icfg.get("provider") == "openrouter":
+    last = None
+    try:
+        q = urllib.parse.quote((prompt or "")[:280])
+        w = int(icfg.get("width", 1024)); h = int(icfg.get("height", 1024))
+        url = f"{icfg.get('pollinations_url', 'https://image.pollinations.ai/prompt/')}{q}?width={w}&height={h}&nologo=true&seed={secrets.randbelow(10**6)}"
+        req = urllib.request.Request(url, headers={"User-Agent": _UA})
+        with _make_opener().open(req, timeout=150) as r:
+            data = r.read(6 * 1024 * 1024)
+        if data and (data[:3] == b"\xff\xd8\xff" or data[:8] == b"\x89PNG\r\n\x1a\n"):
+            return data
+        last = RuntimeError("empty image")
+    except Exception as e:  # noqa: BLE001
+        last = e
+        print("draw pollinations err", e, flush=True)
+    try:
         url = "https://openrouter.ai/api/v1/chat/completions"
         payload = {"model": icfg.get("model", "google/gemini-2.5-flash-image"),
                    "messages": [{"role": "user", "content": prompt}], "modalities": ["image", "text"]}
@@ -2580,8 +2595,11 @@ def draw_image(prompt):
             u = ((imgs[0].get("image_url") or {}).get("url")) or ""
             if u.startswith("data:"):
                 return base64.b64decode(u.split(",", 1)[1])
-        raise RuntimeError("no image returned")
-    raise RuntimeError("image provider not configured")
+        last = RuntimeError("no image returned")
+    except Exception as e:  # noqa: BLE001
+        last = e
+        print("draw openrouter err", e, flush=True)
+    raise RuntimeError(str(last)[:120] if last else "draw failed")
 
 
 def handle_voice(msg, uid, chat_id):
@@ -2906,12 +2924,27 @@ def handle_reminders():
         c.commit()
 
 
+PID_FILE = os.path.join(HERE, "bot.pid")
+
+
 def main():
     init_db()
-    print("vesper_ai_bot v2 started", time.strftime("%F %T"), flush=True)
+    # 单实例锁：新实例启动会写 pid，旧实例下一轮检测到 pid 不一致就自动退出
+    try:
+        open(PID_FILE, "w").write(str(os.getpid()))
+    except Exception:  # noqa: BLE001
+        pass
+    print("vesper_ai_bot v2 started", time.strftime("%F %T"), "pid", os.getpid(), flush=True)
     offset = 0
     while True:
         try:
+            try:
+                cur_pid = open(PID_FILE).read().strip()
+                if cur_pid and cur_pid != str(os.getpid()):
+                    print("another instance is active, exit", flush=True)
+                    break
+            except Exception:  # noqa: BLE001
+                pass
             handle_reminders()
             expire_orders()
             poll_okpay_orders()
