@@ -169,6 +169,8 @@ def init_db():
             "sub_used": "INTEGER DEFAULT 0",
             "video_date": "TEXT",
             "video_used": "INTEGER DEFAULT 0",
+            "edit_date": "TEXT",
+            "edit_used": "INTEGER DEFAULT 0",
             "asr_date": "TEXT",
             "asr_used": "INTEGER DEFAULT 0",
             "tts_date": "TEXT",
@@ -1191,8 +1193,9 @@ def kb_settings(cur=None):
 def kb_tools():
     return {"inline_keyboard": [
         [{"text": "🧩 长期记忆", "callback_data": "memory"}, {"text": "📄 导出上次回复", "callback_data": "export"}],
-        [{"text": "🎨 免费画图", "callback_data": "draw_tip"}, {"text": "🎬 视频", "callback_data": "video_tip"}],
-        [{"text": "🔊 朗读上次回复", "callback_data": "tts_last"}, {"text": "📄 导出上次回复", "callback_data": "export"}],
+        [{"text": "🎨 免费画图", "callback_data": "draw_tip"}, {"text": "🖼 一键P图", "callback_data": "edit_tip"}],
+        [{"text": "🎬 视频", "callback_data": "video_tip"}, {"text": "🔊 朗读上次回复", "callback_data": "tts_last"}],
+
         [{"text": "📂 我的文件", "callback_data": "files"}],
         [{"text": "🧰 技能库", "callback_data": "skills"}, {"text": "🧹 清空对话", "callback_data": "clear"}],
         [{"text": "⬅️ 返回主菜单", "callback_data": "home"}],
@@ -2431,6 +2434,10 @@ def handle_callback(cb):
                 except Exception as e:  # noqa: BLE001
                     print("redraw err", e, flush=True)
                     send(chat_id, "⚠️ 重绘失败：" + str(e)[:120])
+    elif data == "edit_tip":
+        answer_cb(cb["id"])
+        used, free_n, remain = edit_quota(uid)
+        send(chat_id, f"🖼 一键P图：回复一张图片发送 /edit 修改描述（或图片配文 /edit 描述）\n今日免费剩余：{remain}/{free_n} 张（每天 0 点重置）")
     elif data == "video_tip":
         answer_cb(cb["id"])
         used, free_n, remain = video_quota(uid)
@@ -2716,6 +2723,10 @@ def handle_media(msg, uid, chat_id):
         if not data:
             send(chat_id, "⚠️ 图片下载失败。")
             return
+        if re.match(r"^/(edit|p|p图|改图)(\s|$)", caption):
+            prompt = re.sub(r"^/(edit|p|p图|改图)\s*", "", caption).strip()
+            handle_edit(uid, chat_id, data, prompt)
+            return
         handle_chat(msg, uid, chat_id, caption or "请识别这张图片并回答。", media=(data, "image/jpeg"))
         return
     fid = doc.get("file_id")
@@ -2729,6 +2740,10 @@ def handle_media(msg, uid, chat_id):
         send(chat_id, "⚠️ 文件下载失败。")
         return
     if mime.startswith("image/"):
+        if re.match(r"^/(edit|p|p图|改图)(\s|$)", caption):
+            prompt = re.sub(r"^/(edit|p|p图|改图)\s*", "", caption).strip()
+            handle_edit(uid, chat_id, data, prompt)
+            return
         handle_chat(msg, uid, chat_id, caption or "请识别这张图片并回答。", media=(data, mime))
         return
     if mime.startswith("text/") or fname.endswith(TEXT_EXT):
@@ -2957,6 +2972,11 @@ def draw_image(prompt):
     full_prompt = _rewrite_image_prompt(prompt)
     q = urllib.parse.quote(full_prompt)
     w, h = _prompt_size(prompt)
+    if _agnes_keys():
+        try:
+            return _agnes_image_gen(full_prompt, w, h)
+        except Exception as e:  # noqa: BLE001
+            print("agnes image err", str(e)[:120], flush=True)
     if key:
         models = [m for m in (icfg.get("models") or []) if m] or [icfg.get("model") or "black-forest-labs/flux.1-schnell"]
         n = len(models)
@@ -3042,11 +3062,220 @@ def consume_video(uid):
     return "paid"
 
 
+_AGNES_RR = [0]
+
+
+def _agnes_cfg():
+    return (((CFG.get("video") or {}).get("providers") or {}).get("agnes") or {})
+
+
+def _agnes_keys():
+    c = _agnes_cfg()
+    ks = [k for k in (c.get("api_keys") or []) if k]
+    if c.get("api_key"):
+        ks.insert(0, c["api_key"])
+    out = []
+    for k in ks:
+        if k not in out:
+            out.append(k)
+    return out
+
+
+def _agnes_call(path, body=None, timeout=90, method=None):
+    """Agnes 请求，带多 key 轮换与失败自动切换。path 可为 /xxx 或完整 URL。"""
+    keys = _agnes_keys()
+    if not keys:
+        raise RuntimeError("agnes_unconfigured")
+    base = (_agnes_cfg().get("api_base") or "https://apihub.agnes-ai.com/v1").rstrip("/")
+    url = path if path.startswith("http") else base + path
+    n = len(keys)
+    start = _AGNES_RR[0] % n
+    last = None
+    for i in range(n):
+        k = keys[(start + i) % n]
+        try:
+            hdrs = {"Authorization": "Bearer " + k, "User-Agent": _UA}
+            data = None
+            if body is not None:
+                hdrs["Content-Type"] = "application/json"
+                data = json.dumps(body).encode()
+            req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
+            with _make_opener().open(req, timeout=timeout) as r:
+                d = json.loads(r.read().decode("utf-8", "ignore"))
+            _AGNES_RR[0] = (start + i) % n
+            return d
+        except urllib.error.HTTPError as e:
+            bt = ""
+            try:
+                bt = e.read().decode("utf-8", "ignore")
+            except Exception:  # noqa: BLE001
+                pass
+            last = (e.code, bt[:200])
+            if e.code in (401, 402, 403, 429, 500, 502, 503, 504) or "queue" in bt.lower() or "unavailable" in bt.lower():
+                print("agnes key fail", e.code, bt[:80], flush=True)
+                continue
+            raise RuntimeError("agnes %s %s" % (e.code, bt[:140]))
+        except Exception as e:  # noqa: BLE001
+            last = (0, str(e)[:160])
+            continue
+    raise RuntimeError("agnes_busy " + str(last)[:160])
+
+
+def _agnes_size(w, h):
+    if w > h * 1.1:
+        return "1024x768"
+    if h > w * 1.1:
+        return "768x1024"
+    return "1024x1024"
+
+
+def _download_bytes(url, timeout=120):
+    req = urllib.request.Request(url, headers={"User-Agent": _UA})
+    with _make_opener().open(req, timeout=timeout) as r:
+        return r.read(60 * 1024 * 1024)
+
+
+def _agnes_image_gen(prompt, w=None, h=None):
+    icfg = CFG.get("image") or {}
+    acfg = icfg.get("agnes") or {}
+    body = {"model": acfg.get("model") or "agnes-image-2.1-flash", "prompt": prompt[:1500],
+            "size": _agnes_size(w or 1024, h or 1024), "n": 1}
+    d = _agnes_call("/images/generations", body, timeout=150)
+    it = ((d or {}).get("data") or [{}])[0]
+    if it.get("b64_json"):
+        return base64.b64decode(it["b64_json"])
+    u = it.get("url")
+    if not u:
+        raise RuntimeError("agnes image no url")
+    return _download_bytes(u)
+
+
+def _media_upload(img_bytes, mime="image/jpeg"):
+    pkey = ((CFG.get("image") or {}).get("api_key") or "").strip()
+    if not pkey:
+        raise RuntimeError("media_unconfigured")
+    body = json.dumps({"data": base64.b64encode(img_bytes).decode(), "contentType": mime, "name": "edit.jpg"}).encode()
+    req = urllib.request.Request("https://media.pollinations.ai/upload", data=body,
+                                 headers={"Authorization": "Bearer " + pkey, "Content-Type": "application/json", "User-Agent": _UA})
+    with _make_opener().open(req, timeout=60) as r:
+        d = json.loads(r.read().decode("utf-8", "ignore"))
+    if not d.get("url"):
+        raise RuntimeError("media upload failed")
+    return d.get("id"), d["url"], pkey
+
+
+def _media_delete(mid, pkey):
+    if not mid:
+        return
+    try:
+        req = urllib.request.Request("https://media.pollinations.ai/media/" + str(mid), method="DELETE",
+                                     headers={"Authorization": "Bearer " + pkey})
+        with _make_opener().open(req, timeout=30) as r:
+            r.read()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _agnes_image_edit(img_bytes, prompt, mime="image/jpeg"):
+    mid = None; pkey = None
+    try:
+        mid, url, pkey = _media_upload(img_bytes, mime)
+        acfg = (CFG.get("image") or {}).get("agnes") or {}
+        body = {"model": acfg.get("model") or "agnes-image-2.1-flash", "prompt": prompt[:1500], "size": "1024x1024", "n": 1, "image": url}
+        d = _agnes_call("/images/generations", body, timeout=180)
+        it = ((d or {}).get("data") or [{}])[0]
+        if it.get("b64_json"):
+            return base64.b64decode(it["b64_json"])
+        u = it.get("url")
+        if not u:
+            raise RuntimeError("agnes edit no url")
+        return _download_bytes(u)
+    finally:
+        if mid and pkey:
+            _media_delete(mid, pkey)
+
+
+def edit_quota(uid):
+    icfg = CFG.get("image") or {}
+    free = int(icfg.get("edit_free_daily", 5))
+    if is_paid_user(get_user(uid)):
+        free = int((CFG.get("paid") or {}).get("edit_free_daily", 15))
+    if is_admin(uid):
+        return 0, free, free
+    u = get_user(uid) or {}
+    used = int(u.get("edit_used") or 0) if u.get("edit_date") == today_str() else 0
+    return used, free, max(0, free - used)
+
+
+def consume_edit(uid):
+    icfg = CFG.get("image") or {}
+    free = int(icfg.get("edit_free_daily", 5))
+    if is_paid_user(get_user(uid)):
+        free = int((CFG.get("paid") or {}).get("edit_free_daily", 15))
+    if is_admin(uid):
+        return "free"
+    u = get_user(uid) or {}
+    used = int(u.get("edit_used") or 0) if u.get("edit_date") == today_str() else 0
+    if used < free:
+        update_user(uid, edit_date=today_str(), edit_used=used + 1)
+        return "free"
+    cost = int(icfg.get("edit_cost_tokens", 100000))
+    rem = sub_remaining(u)
+    if rem >= cost:
+        update_user(uid, sub_date=today_str(), sub_used=(int(u.get("sub_used") or 0) if u.get("sub_date") == today_str() else 0) + cost,
+                    edit_date=today_str(), edit_used=used + 1)
+        return "sub"
+    add_balance(uid, -cost)
+    update_user(uid, edit_date=today_str(), edit_used=used + 1)
+    return "paid"
+
+
+def handle_edit(uid, chat_id, img_bytes, prompt):
+    u = get_user(uid)
+    if not u:
+        send(chat_id, "请先发送 /start 初始化账号。")
+        return
+    if not prompt:
+        used, free_n, remain = edit_quota(uid)
+        send(chat_id, f"🖼 用法：回复一张图并发送 /edit 修改描述\n今日免费P图剩余：{remain}/{free_n} 张")
+        return
+    if not _image_guard(prompt):
+        if policy_active(uid):
+            register_violation(uid, "edit_minor", "minor_prompt", prompt[:120])
+        send(chat_id, "🈲 涉及未成年人的图像修改一律不允许。")
+        return
+    icost = int((CFG.get("image") or {}).get("edit_cost_tokens", 100000))
+    used, free_n, remain = edit_quota(uid)
+    if remain <= 0 and not is_admin(uid) and (get_user(uid).get("balance") or 0) < icost and sub_remaining(get_user(uid)) < icost:
+        send(chat_id, f"🔋 今日免费P图已用完（{free_n} 张/天），余额不足支付 {fmt_tokens(icost)} token/张。")
+        return
+    send(chat_id, "🖼 正在P图…")
+    try:
+        out = _agnes_image_edit(img_bytes, _rewrite_image_prompt(prompt))
+        mode = consume_edit(uid)
+        _, free_n, remain2 = edit_quota(uid)
+        if mode == "free":
+            cap = f"🖼 {prompt[:150]}\n· 今日免费剩余 {remain2}/{free_n}"
+        elif mode == "sub":
+            cap = f"🖼 {prompt[:150]}\n· 已用会员额度 {fmt_tokens(icost)}"
+        else:
+            cap = f"🖼 {prompt[:150]}\n· 本次消耗 {fmt_tokens(icost)} token"
+        send_photo_bytes(chat_id, out, cap)
+    except Exception as e:  # noqa: BLE001
+        msg = str(e)
+        print("edit err", msg[:160], flush=True)
+        if "agnes_busy" in msg or "queue" in msg.lower():
+            send(chat_id, "🖼 P图通道忙，请稍后再试（未扣费）。")
+        elif "unconfigured" in msg:
+            send(chat_id, "🖼 P图通道暂未配置，请稍后再试。")
+        else:
+            send(chat_id, "⚠️ P图失败，请稍后再试。")
+
+
 def _video_agnes(prompt, seconds=5):
     vcfg = CFG.get("video") or {}
     ap = (vcfg.get("providers") or {}).get("agnes") or {}
-    key = (ap.get("api_key") or "").strip()
-    if not key:
+    if not _agnes_keys():
         raise RuntimeError("agnes_unconfigured")
     base = (ap.get("api_base") or "https://apihub.agnes-ai.com/v1").rstrip("/")
     hub = base.rsplit("/v1", 1)[0]
@@ -3060,20 +3289,12 @@ def _video_agnes(prompt, seconds=5):
         ratio = "16:9"
     payload = {"model": ap.get("model") or "agnes-video-2.5-flash", "prompt": prompt[:1500], "seconds": str(sec),
                "mode": "text", "size": "720P", "aspect_ratio": ratio, "n": 1, "seed": secrets.randbelow(10**9)}
-    req = urllib.request.Request(base + "/videos", data=json.dumps(payload).encode(),
-                                 headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"})
     try:
-        with _make_opener().open(req, timeout=60) as r:
-            d = json.loads(r.read().decode("utf-8", "ignore"))
-    except urllib.error.HTTPError as e:
-        body = ""
-        try:
-            body = e.read().decode("utf-8", "ignore")
-        except Exception:  # noqa: BLE001
-            pass
-        if e.code in (429, 503) or "queue" in body.lower():
+        d = _agnes_call("/videos", payload, timeout=60)
+    except RuntimeError as e:
+        if "queue" in str(e).lower() or "agnes_busy" in str(e):
             raise RuntimeError("BUSY:30")
-        raise RuntimeError("agnes create %s %s" % (e.code, body[:100]))
+        raise
     task_id = d.get("task_id") or d.get("id")
     video_id = d.get("video_id")
     if not task_id and not video_id:
@@ -3082,10 +3303,8 @@ def _video_agnes(prompt, seconds=5):
     time.sleep(4)
     while time.time() < deadline:
         url = f"{hub}/agnesapi?video_id={video_id}" if video_id else f"{base}/videos/{task_id}"
-        rq = urllib.request.Request(url, headers={"Authorization": "Bearer " + key})
         try:
-            with _make_opener().open(rq, timeout=60) as r2:
-                st = json.loads(r2.read().decode("utf-8", "ignore"))
+            st = _agnes_call(url, None, timeout=60)
         except Exception as e:  # noqa: BLE001
             print("agnes poll err", str(e)[:80], flush=True)
             time.sleep(5); continue
@@ -3094,9 +3313,7 @@ def _video_agnes(prompt, seconds=5):
             vurl = st.get("url") or st.get("video_url") or st.get("remixed_from_video_id")
             if not vurl:
                 raise RuntimeError("agnes completed without url")
-            rq2 = urllib.request.Request(vurl, headers={"User-Agent": _UA})
-            with _make_opener().open(rq2, timeout=180) as r3:
-                return r3.read(60 * 1024 * 1024)
+            return _download_bytes(vurl, timeout=180)
         if status == "failed":
             raise RuntimeError("agnes failed: " + str(st.get("error") or "")[:120])
         time.sleep(4)
@@ -3403,6 +3620,27 @@ def handle_update(upd):
                 except Exception:  # noqa: BLE001
                     send(chat["id"], reply[:3900])
             return
+        if cmd in ("/edit", "/p", "/p图", "/改图"):
+            prompt = rest.strip()
+            rp = msg.get("reply_to_message") or {}
+            ph = rp.get("photo") or []
+            rdoc = rp.get("document") or {}
+            fid = None
+            mime = "image/jpeg"
+            if ph:
+                fid = ph[-1]["file_id"]
+            elif (rdoc.get("mime_type") or "").startswith("image/"):
+                fid = rdoc.get("file_id"); mime = rdoc.get("mime_type") or "image/jpeg"
+            if not fid:
+                used, free_n, remain = edit_quota(uid)
+                send(chat["id"], f"🖼 用法：回复一张图片发送 /edit 修改描述（也可以图片配文 /edit 描述）\n今日免费P图剩余：{remain}/{free_n} 张")
+                return
+            data, _fp = _tg_download(fid)
+            if not data:
+                send(chat["id"], "⚠️ 图片下载失败。")
+                return
+            handle_edit(uid, chat["id"], data, prompt)
+            return
         if cmd == "/video":
             prompt = rest.strip()
             if not prompt:
@@ -3537,7 +3775,7 @@ def handle_update(upd):
             send(chat["id"], f"💳 充值余额\n\n{tiers}\n\n点下面档位用 Telegram Stars 支付自动到账，或 /redeem 卡密。", kb_recharge())
             return
         if cmd == "/help":
-            send(chat["id"], "命令：/start 主菜单 · /balance 余额 · /buy 充值 · /redeem 卡密 · /invite 邀请 · /model 换模型 · /speed 速度 · /level 破甲程度 · /mode 场景 · /memory 记忆 · /remind 10m 事项 提醒 · /export 导出上次回复 · /clear 清空对话 · /skills 技能库 · /contact 联系方式 · /lang 语言 · /help")
+            send(chat["id"], "命令：/start 主菜单 · /balance 余额 · /buy 充值 · /redeem 卡密 · /invite 邀请 · /top 邀请榜 · /model 换模型 · /speed 速度 · /level 破甲程度 · /mode 场景 · /memory 记忆 · /remind 10m 事项 · /clear 清空对话 · /export 导出上次回复 · /draw 画图 · /edit 回复图片改图 · /video 视频 · /tts 朗读 · /skills 技能库 · /contact 联系 · /lang 语言 · /help")
             return
         send(chat["id"], "未知命令，发送 /start 打开主菜单。")
         return

@@ -573,3 +573,29 @@ DeepSeek 原生 function calling 工具环（最多 2 轮工具 + 1 轮总结，
 - 轮询：`GET https://apihub.agnes-ai.com/agnesapi?video_id=...`（Bearer），状态 completed → 取 `url` 下载 mp4。
 - 当前 Agnes 返回 `503 video_queue_full`（服务端队列满），已处理为「🎬 视频队列满了，请 N 秒后再试（未扣费）」；队列恢复后自动可用。
 - 按提示词自动选比例：含 竖/portrait/9:16 → 9:16；方/square/1:1 → 1:1；否则 16:9。
+
+## 三十九、v34：Agnes 全面接入（多 key 池 / 生图 / P图 / 视频）
+### 1) 多 key 池（支持多人使用）
+- `config.json → video.providers.agnes.api_keys = ["sk-…", "sk-…"]`（数组；旧 `api_key` 仍兼容）。
+- `_agnes_call()` 轮询所有 key，遇到 401/402/403/429/5xx/队列满/不可用自动换下一个 key 重试；成功的 key 记为下次起点（分摊配额）。
+- 因此多个人同时用会分散到不同 key；加 key 只需往数组里追加。
+
+### 2) Agnes 生图（免费、无水印，质量更高）
+- 模型 `agnes-image-2.1-flash`（`/v1/images/generations`，size 1024x1024 / 1024x768 / 768x1024 自动按横竖选）。
+- `/draw` 优先走 Agnes（免费、无水印、PNG 1.6MB），失败才回退 Pollinations（flux / z-image / moss）。
+- 实测：`draw_image("a cute orange cat on a keyboard")` → Agnes 出图 1,671,433 字节 PNG，28.5 秒，无水印。
+- 计费不变：免费 15 张/天、付费 20 张/天，超出 12 万 token/张。
+
+### 3) P图（图生图，`/edit`）
+- 两种用法：① 回复一张图片发送 `/edit 把背景换成海滩`；② 图片配文 `/edit 变成水彩画`（`/p`、`/p图`、`/改图` 同义）。
+- 流程：图片 → 上传 Pollinations Media（`media.pollinations.ai/upload`，临时不可枚举 URL）→ Agnes `image` 字段 → 下载结果 → **立刻 DELETE 掉临时上传**（实测 deleted:true）。
+- 复用破甲改写/成人后缀；未成年提示硬拦截；免费 5 张/天、付费 15 张/天，超出 10 万 token/张（会员额度可抵扣），管理员免费。
+- 实测：`_agnes_image_edit` 把橘猫图变成水彩画 1,570,522 字节 PNG（23 秒）；离线验证：5 张免费 → 第 6 张扣 10 万 → 未成年提示被拒。
+
+### 4) 视频
+- 沿用 `agnes-video-2.5-flash`（免费、720P、4–12 秒，queue 满时提示稍后再试不扣费）与 Pollinations 付费回退；现在视频也走多 key 池。
+- 免费 1 条/天（付费 3 条/天），超出 150 万 token/条。
+
+### 5) 测试
+- 真实调用：Agnes 生图 ✅、Agnes P图 ✅、上传/删除媒体 ✅；轮换模版测试 ✅。
+- 离线回归：/start、/draw、/edit 回复、/edit 配文、/video、每日领取、4 档会员卡、工具菜单按钮（含一键P图）、edit_tip/video_tip/draw_tip、Stars 账单、付费等级权限、模型列表、/help 全过。
