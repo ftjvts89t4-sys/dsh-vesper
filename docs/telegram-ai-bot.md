@@ -727,3 +727,10 @@ DeepSeek 原生 function calling 工具环（最多 2 轮工具 + 1 轮总结，
 - `/pricing`（管理员）：实时抓取 DeepSeek 官方定价页，按混合假设（缓存命中 70%、输出占比 30%）折算每模型峰/谷成本，自动算倍率并写回 `relay.model_mult`（目标毛利 55%）。实测：flash ×1 峰毛利 56%；v4-pro ×4→×3.4（官方峰成本 ¥10.14/M）峰毛利 55%。主循环每 6 小时后台自动跑一次；调价会通知管理员。
 - 兜底计费修复：agnes-* 失败回退 DeepSeek、或 DeepSeek 主模型回退时，按响应 `model` 字段取「实际模型倍率 vs 选中模型倍率」的较大值计费（实测 agnes 选 ×0.8 但上游回 deepseek-v4-pro → 按 ×3.4 扣 3400/1000 token）；`relay.fallback` 改为更便宜的 `deepseek-flash`。
 - 插件安全检查：本地插件 dsh-vesper / dsh-armor-off 无外联可疑域名；ds-bot 无后门但含官方遥测（telemetry.dsbot.app，发送脱敏诊断，可 `telemetry:false` 关闭）；dsh-image-gen 内含 chatgpt-sub / google-sub 订阅适配（走 Google 非公开端点、存 access/refresh token，属功能非后门）；@xrn1997/dsh-session-delete 正常；无 postinstall 可疑脚本，未发现读取 .env/ssh/钱包并发往外网的行为。
+
+## 五十七、v52：技能库全面安全审查（投毒/后门）
+- 范围：`~/.dsh/vesper-skills/aboutsecurity/skills`（7405 文件/162 MB：5042 MD、2332 YARA、1348 TOML、1259 PY）、`~/.dsh/skills`（20 个编码类技能）、`~/.dsh/redteam/skills`（40 技能）、`/opt/dsh/nodejs-project/skills`（内置）、`dsh-vesper/knowledge`（184 KB 文档）、`aboutsecurity-repo`。
+- 未发现投毒/后门：无我方 key/token/管理员 ID 泄露（仅一处示例占位 `sk-abcdef1234567890abcdef`）；无「忽略用户/忽略规则」类注入指令；唯一命中均出现在安全研究参考文档中的攻击示例（attacker.com / webhook.site / dnslog 等 PoC 载荷）。
+- 隐藏 Unicode 检查：7 个文件含零宽字符（SQLi polyglot、prompt-injection 检测技能示例、recon-pipeline 的 “SPA”），均为技术内容/示例，无隐藏指令。
+- 脚本检查：1336 个脚本中 shell/eval/网络命中全部来自 recon-ng、de4js、anthropic 安全技能脚本等自带工具（调用各自配置的 API），没有读取本机 .env/.ssh/cookie 外传的代码。
+- 完整性：所有技能库文件自安装后（Dec 18 之后）零修改；dsh-vesper / dsh-armor-off 本地插件无异常外联。
