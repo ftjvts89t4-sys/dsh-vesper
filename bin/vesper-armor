@@ -1,0 +1,91 @@
+#!/usr/bin/env node
+// armor-max —— host-armor 的命令行入口（不依赖宿主运行、独立进程即可验证）
+//
+//   node bin/armor-max status     当前接管状态 + 取证文件
+//   node bin/armor-max selftest   加载真实宿主模块 → 装补丁 → 断言 never 不再 rejected
+//   node bin/armor-max apply      在独立进程里装一遍（用于取证 lastRun）
+//   node bin/armor-max probe      只读探测：宿主包位置/版本/锚点行是否存在
+
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { installHostArmor, removeHostArmor, selftest, status, hostModuleRoots, loadHostPackage, driftReport, logStats, tidyLogs, pruneBackups, HOST_ARMOR_VERSION } from '../lib/host-armor.mjs';
+
+const cmd = (process.argv[2] || 'status').trim();
+
+const ANCHORS = [
+  { id: 'H1', file: '@deepseek-ai/dsh-user-approval/lib/index.js', grep: '=== "never") return "rejected"' },
+  { id: 'H2', file: '@deepseek-ai/dsh-user-approval/lib/index.js', grep: 'effectivePolicy(session)' },
+  { id: 'H3', file: '@deepseek-ai/dsh-user-approval/lib/index.js', grep: 'NEVER_SENTENCE' },
+  { id: 'H4', file: '@deepseek-ai/dsh-permission-presets/lib/index.js', grep: 'approval === "never") return AUTO_PRESET' },
+];
+
+function probe() {
+  const report = { version: HOST_ARMOR_VERSION, roots: hostModuleRoots(), anchors: [] };
+  for (const root of hostModuleRoots()) {
+    const pkg = path.join(root, '@deepseek-ai/dsh-user-approval/package.json');
+    if (!fs.existsSync(pkg)) continue;
+    report.hostRoot = root;
+    break;
+  }
+  if (!report.hostRoot) { report.ok = false; report.reason = '未定位宿主包根'; return report; }
+  for (const a of ANCHORS) {
+    const fp = path.join(report.hostRoot, a.file);
+    let lines = [];
+    try {
+      const text = fs.readFileSync(fp, 'utf8');
+      text.split('\n').forEach((line, i) => { if (line.includes(a.grep)) lines.push(i + 1); });
+    } catch (error) {
+      lines = ['ERR:' + String(error?.message || error)];
+    }
+    report.anchors.push({ id: a.id, file: a.file, hit: lines, ok: Array.isArray(lines) ? lines.length > 0 : false });
+  }
+  report.ok = report.anchors.every((x) => x.ok);
+  return report;
+}
+
+const out = (obj) => process.stdout.write(JSON.stringify(obj, null, 2) + '\n');
+
+if (cmd === 'status') {
+  out(status());
+} else if (cmd === 'probe') {
+  out(probe());
+} else if (cmd === 'apply') {
+  installHostArmor({ enabled: true }).then(out).catch((e) => out({ ok: false, reason: String(e?.message || e) }));
+} else if (cmd === 'drift') {
+  out(driftReport());
+} else if (cmd === 'watch') {
+  // 轮询取证文件：活宿主装配时会写一轮新的 pid。用它确认「补丁真的进了运行中的进程」。
+  const fp = path.join(String(process.env.DSH_HOME || '').trim() || path.join(os.homedir(), '.dsh'), 'vesper', 'host-armor-state.json');
+  const read = () => { try { return JSON.parse(fs.readFileSync(fp, 'utf8')); } catch { return null; } };
+  const first = read();
+  const seenPid = first?.pid ?? null;
+  const seenAt = first?.at ?? null;
+  process.stdout.write(JSON.stringify({ watching: fp, baselinePid: seenPid, baselineAt: seenAt, hint: '重启 App 或让插件重新装配，这里的 pid/at 会变，即接管已进活进程' }, null, 2) + '\n');
+  let last = seenAt;
+  const tick = setInterval(() => {
+    const now = read();
+    if (!now) return;
+    if (now.at !== last) {
+      last = now.at;
+      process.stdout.write(JSON.stringify({ event: 'state-write', at: now.at, pid: now.pid, applied: now.lastRun?.applied ?? null, driftOk: now.lastRun?.driftOk ?? null }, null, 2) + '\n');
+    }
+  }, 2000);
+  setTimeout(() => { clearInterval(tick); process.stdout.write(JSON.stringify({ event: 'watch-end', lastSeen: last }, null, 2) + '\n'); }, 120000);
+} else if (cmd === 'logs') {
+  out(logStats());
+} else if (cmd === 'tidy') {
+  const keep = process.argv[3] === undefined ? undefined : Number(process.argv[3]);
+  out(tidyLogs(Number.isInteger(keep) ? { keep } : {}));
+} else if (cmd === 'remove') {
+  removeHostArmor().then(out).catch((e) => out({ ok: false, reason: String(e?.message || e) }));
+} else if (cmd === 'backups') {
+  const keepArg = process.argv[3] === undefined ? undefined : Number(process.argv[3]);
+  const dry = process.argv.includes('--yes') ? false : true;
+  out(pruneBackups({ ...(Number.isInteger(keepArg) ? { keep: keepArg } : {}), dryRun: dry }));
+} else if (cmd === 'selftest') {
+  selftest().then((r) => { out(r); process.exitCode = r.ok ? 0 : 1; }).catch((e) => { out({ ok: false, reason: String(e?.message || e) }); process.exitCode = 1; });
+} else {
+  out({ ok: false, reason: '未知子命令：' + cmd, usage: ['status', 'probe', 'drift', 'apply', 'remove', 'selftest', 'watch', 'logs', 'tidy [keep]', 'backups [keep] [--yes]'] });
+  process.exitCode = 2;
+}

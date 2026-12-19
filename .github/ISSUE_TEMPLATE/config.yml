@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: README
+    url: https://github.com/ftjvts89t4-sys/dsh-vesper#readme
+    about: Features, install and configuration.

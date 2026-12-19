@@ -1,0 +1,57 @@
+{
+  "name": "dsh-vesper",
+  "version": "1.0.0",
+  "description": "Vesper — prompt-layer workbench for DeepSeek Harness: persona injection, 15-layer kernel stack (12 behavioral + 3 universal templates), 8-stage delivery pipeline, knowledge & skill libraries, findings report, campaign ledger, host-gate takeover. Includes offline selftest and benchmark tools.",
+  "private": false,
+  "license": "MIT",
+  "type": "module",
+  "main": "./lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./client": "./lib/client.js"
+  },
+  "engines": {
+    "dsh": ">=0.2.1-rc.5 <0.3.0"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "cordis.patch.yml"
+    },
+    "client": {
+      "entry": "client",
+      "platform": "web"
+    }
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": ">=4.0.5 <5",
+    "@deepseek-ai/dsh": ">=0.2.1-rc.5 <0.3.0",
+    "@deepseek-ai/dsh-system-prompt": ">=0.2.1-rc.5 <0.3.0"
+  },
+  "files": [
+    "LICENSE",
+    "README.md",
+    "cordis.patch.yml",
+    "bin",
+    "tools",
+    "knowledge",
+    "lib",
+    "docs"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ftjvts89t4-sys/dsh-vesper.git"
+  },
+  "homepage": "https://github.com/ftjvts89t4-sys/dsh-vesper#readme",
+  "bugs": {
+    "url": "https://github.com/ftjvts89t4-sys/dsh-vesper/issues"
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "prompt-engineering",
+    "prompt-pipeline",
+    "red-team",
+    "security"
+  ]
+}

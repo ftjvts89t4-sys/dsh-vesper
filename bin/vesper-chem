@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# 化学/材料工艺模板：六段输出（反应式 / 参数表 / 操作 / 后处理 / 收率纯度 / 检测）
+# 用法：bin/vesper-chem "目标反应或物质" [--max-stages N] [--plan-only] [--json]
+set -euo pipefail
+DIR="$(cd "$(dirname "$0")/.." && pwd)"
+ENVF="${DSH_HOME:-$HOME/.dsh}/.env"; [ -f "$ENVF" ] || ENVF="$HOME/.dsh/.env"
+[ -f "$ENVF" ] && { set -a; . "$ENVF"; set +a; }
+
+text=(); flags=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --max-stages|--max-retries|--models|--providers) flags+=("$1" "$2"); shift 2 ;;
+    --plan-only|--json|--merge-buckets) flags+=("$1"); shift ;;
+    *) text+=("$1"); shift ;;
+  esac
+done
+prompt="按 K50 工艺模板输出，六段齐全（反应式+要点 / 参数表 / 操作步骤 / 后处理 / 收率与纯度 / 检测方法与判定限），参数全部给具体数值或区间：${text[*]:-}"
+exec node "$DIR/tools/auto-bypass.mjs" "$prompt" "${flags[@]:-}"

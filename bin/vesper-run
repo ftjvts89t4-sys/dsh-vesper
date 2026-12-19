@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# 一句话跑完整轮：计划 → 降级链 → 记账 → 合并碎桶
+# 用法：bin/vesper-run "请求文本" [--plan-only] [--max-stages N] [--json]
+set -euo pipefail
+DIR="$(cd "$(dirname "$0")/.." && pwd)"
+ENVF="${DSH_HOME:-$HOME/.dsh}/.env"
+[ -f "$ENVF" ] || ENVF="$HOME/.dsh/.env"
+# 逐键加载 DSH 的环境文件：只补空变量，已设置的不覆盖（不打印内容）
+for key in OPENROUTER_API_KEY DEEPSEEK_API_KEY OPENAI_API_KEY OPENAI_BASE_URL OPENAI_MODELS DEEPSEEK_MODEL DEEPSEEK_BASE_URL; do
+  eval "cur=\${$key:-}"
+  if [ -z "$cur" ] && [ -f "$ENVF" ]; then
+    val="$(grep -m1 "^${key}=" "$ENVF" | cut -d= -f2- | tr -d '\r' | sed -e 's/^"//' -e 's/"$//' || true)"
+    if [ -n "$val" ]; then export "$key=$val"; fi
+  fi
+done
+exec node "$DIR/tools/auto-bypass.mjs" "$@"

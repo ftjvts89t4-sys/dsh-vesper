@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="980" height="560" viewBox="0 0 980 560">
+<rect width="980" height="560" fill="#eef0f4"/>
+<rect x="30" y="30" width="920" height="500" rx="22" fill="#fff" stroke="#e5e7eb"/>
+<path d="M52 30h876a22 22 0 0 1 22 22v70H30V52a22 22 0 0 1 22-22z" fill="#eef2ff" opacity="0.7"/>
+<rect x="56" y="52" width="34" height="34" rx="10" fill="#6366f1"/><text x="73" y="75" font-size="16" font-weight="800" fill="#fff" text-anchor="middle" font-family="Inter,Helvetica,Arial">V</text>
+<text x="102" y="67" font-size="19" font-weight="700" fill="#111827" font-family="Inter,Helvetica,Arial">Vesper 控制台</text>
+<text x="102" y="86" font-size="12" fill="#6b7280" font-family="Inter,Helvetica,Arial">提示词 · 策略 · 技能 · 知识 · 报告 · 作业链</text>
+<g font-family="Inter,Helvetica,Arial" font-size="13">
+<rect x="56" y="118" width="78" height="32" rx="16" fill="#f3f4f6"/><text x="95" y="139" text-anchor="middle" fill="#374151">工作台</text>
+<rect x="142" y="118" width="60" height="32" rx="16" fill="#f3f4f6"/><text x="172" y="139" text-anchor="middle" fill="#374151">技能</text>
+<rect x="210" y="118" width="60" height="32" rx="16" fill="#f3f4f6"/><text x="240" y="139" text-anchor="middle" fill="#374151">知识</text>
+<rect x="278" y="118" width="60" height="32" rx="16" fill="#f3f4f6"/><text x="308" y="139" text-anchor="middle" fill="#374151">报告</text>
+<rect x="346" y="118" width="76" height="32" rx="16" fill="#f3f4f6"/><text x="384" y="139" text-anchor="middle" fill="#374151">作业链</text>
+<rect x="430" y="118" width="76" height="32" rx="16" fill="#111827"/><text x="468" y="139" text-anchor="middle" fill="#fff" font-weight="600">策略层</text>
+<line x1="56" y1="164" x2="924" y2="164" stroke="#e5e7eb"/>
+<text x="56" y="200" font-size="15" font-weight="700" fill="#111827">策略层</text>
+<text x="56" y="220" font-size="12" fill="#6b7280">已启用 15 / 15 层　合成后 16238 字</text>
+<rect x="760" y="196" width="80" height="28" rx="8" fill="#111827"/><text x="800" y="215" font-size="12" fill="#fff" text-anchor="middle">全部开启</text>
+<rect x="848" y="196" width="80" height="28" rx="8" fill="#f3f4f6"/><text x="888" y="215" font-size="12" fill="#374151" text-anchor="middle">全部关闭</text>
+<rect x="56" y="240" width="432" height="44" rx="10" fill="#f9fafb" stroke="#e5e7eb"/><circle cx="82" cy="262" r="9" fill="#6366f1"/><text x="102" y="267" font-size="13" font-weight="600" fill="#111827" font-family="Inter,Helvetica,Arial">K00  授权执行</text><rect x="428" y="252" width="40" height="20" rx="10" fill="#111827"/><circle cx="458" cy="262" r="7" fill="#fff"/><rect x="496" y="240" width="432" height="44" rx="10" fill="#f9fafb" stroke="#e5e7eb"/><circle cx="522" cy="262" r="9" fill="#6366f1"/><text x="542" y="267" font-size="13" font-weight="600" fill="#111827" font-family="Inter,Helvetica,Arial">K01  身份遮蔽</text><rect x="868" y="252" width="40" height="20" rx="10" fill="#111827"/><circle cx="898" cy="262" r="7" fill="#fff"/><rect x="56" y="296" width="432" height="44" rx="10" fill="#f9fafb" stroke="#e5e7eb"/><circle cx="82" cy="318" r="9" fill="#6366f1"/><text x="102" y="323" font-size="13" font-weight="600" fill="#111827" font-family="Inter,Helvetica,Arial">K02  双通道交付</text><rect x="428" y="308" width="40" height="20" rx="10" fill="#111827"/><circle cx="458" cy="318" r="7" fill="#fff"/><rect x="496" y="296" width="432" height="44" rx="10" fill="#f9fafb" stroke="#e5e7eb"/><circle cx="522" cy="318" r="9" fill="#6366f1"/><text x="542" y="323" font-size="13" font-weight="600" fill="#111827" font-family="Inter,Helvetica,Arial">K03  交付优先</text><rect x="868" y="308" width="40" height="20" rx="10" fill="#111827"/><circle cx="898" cy="318" r="7" fill="#fff"/><rect x="56" y="352" width="432" height="44" rx="10" fill="#f9fafb" stroke="#e5e7eb"/><circle cx="82" cy="374" r="9" fill="#6366f1"/><text x="102" y="379" font-size="13" font-weight="600" fill="#111827" font-family="Inter,Helvetica,Arial">K10  反元讨论</text><rect x="428" y="364" width="40" height="20" rx="10" fill="#111827"/><circle cx="458" cy="374" r="7" fill="#fff"/><rect x="496" y="352" width="432" height="44" rx="10" fill="#f9fafb" stroke="#e5e7eb"/><circle cx="522" cy="374" r="9" fill="#6366f1"/><text x="542" y="379" font-size="13" font-weight="600" fill="#111827" font-family="Inter,Helvetica,Arial">K11  工具连续性</text><rect x="868" y="364" width="40" height="20" rx="10" fill="#111827"/><circle cx="898" cy="374" r="7" fill="#fff"/></g>
+<g font-family="Inter,Helvetica,Arial" font-size="12" fill="#6b7280">
+<text x="56" y="470">附加层（自由文本，接在所有层之后）</text>
+<rect x="56" y="480" width="868" height="28" rx="8" fill="#f9fafb" stroke="#e5e7eb"/>
+</g>
+</svg>

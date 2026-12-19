@@ -1,0 +1,1658 @@
+#!/usr/bin/env python3
+"""Vesper 破甲 AI — Telegram 付费破甲机器人 v2
+
+对标 @XNB77_bot 并增强：
+- 余额制（token 扣费，按模型倍率）
+- 每日免费、有效邀请奖励（被邀请人完成首次对话才计入）
+- 充值：Telegram Stars 自动到账 + 卡密兑换 + 管理员发放
+- 模型切换（deepseek-flash / deepseek-v4-pro）
+- 回答速度（极速/均衡/深度/满血）与场景模式（/mode：默认全能/极速助手/深度调研/长篇创作/代码与逆向）
+- 多对话切换（A/B 两个窗口）、长期记忆（/memory）、定时提醒（/remind）、导出上次回复（/export）
+- 内容风控：归一化 + 编码解码 + 拼音/变形识别 + 越狱话术识别 + 违规计数（自动禁言/封禁）+ 频率限制 + 输出兜底
+- 主人（admin_ids）豁免全部限制
+
+运行：python3 -u ai_bot.py   依赖：仅标准库 + sqlite3
+"""
+import base64
+import binascii
+import json
+import os
+import re
+import secrets
+import sqlite3
+import threading
+import time
+import unicodedata
+import http.client
+import ast
+import html
+import operator
+import urllib.error
+import urllib.parse
+import urllib.request
+from collections import defaultdict, deque
+from datetime import date, datetime, timedelta
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+CFG_PATH = os.path.join(HERE, "config.json")
+DB_PATH = os.path.join(HERE, "vesper_ai_bot.db")
+
+CFG = json.load(open(CFG_PATH, encoding="utf-8"))
+API = f"https://api.telegram.org/bot{CFG['bot_token']}"
+DB_LOCK = threading.Lock()
+PENDING = {}
+POLICY = CFG.get("policy") or {}
+
+
+def policy_active(uid):
+    if not POLICY.get("enabled"):
+        return False
+    if is_admin(uid) and POLICY.get("owner_exempt", True):
+        return False
+    return True
+RATE = defaultdict(deque)  # uid -> deque[timestamps]
+SPAM = defaultdict(deque)  # uid -> deque[(ts, text)]
+
+
+# ================================================================ DB
+def db():
+    conn = sqlite3.connect(DB_PATH, timeout=20)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def _ensure_cols(c, table, cols):
+    have = {r["name"] for r in c.execute(f"PRAGMA table_info({table})")}
+    for name, ddl in cols.items():
+        if name not in have:
+            c.execute(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}")
+
+
+def init_db():
+    with DB_LOCK, db() as c:
+        c.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS users(
+                uid INTEGER PRIMARY KEY,
+                username TEXT,
+                first_name TEXT,
+                balance INTEGER DEFAULT 0,
+                daily_date TEXT,
+                invited_by INTEGER,
+                invite_count INTEGER DEFAULT 0,
+                model TEXT,
+                history TEXT DEFAULT '[]',
+                used_today INTEGER DEFAULT 0,
+                used_today_date TEXT,
+                used_calls_today INTEGER DEFAULT 0,
+                created_at TEXT
+            );
+            CREATE TABLE IF NOT EXISTS codes(
+                code TEXT PRIMARY KEY,
+                tokens INTEGER NOT NULL,
+                created_at TEXT,
+                used_by INTEGER,
+                used_at TEXT
+            );
+            CREATE TABLE IF NOT EXISTS logs(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                uid INTEGER, model TEXT, prompt_tokens INTEGER, completion_tokens INTEGER,
+                total INTEGER, at TEXT
+            );
+            CREATE TABLE IF NOT EXISTS conversations(
+                uid INTEGER, slot INTEGER, history TEXT DEFAULT '[]',
+                PRIMARY KEY(uid, slot)
+            );
+            CREATE TABLE IF NOT EXISTS memory(
+                id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER, content TEXT, at TEXT
+            );
+            CREATE TABLE IF NOT EXISTS reminders(
+                id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER, at_ts REAL, text TEXT, sent INTEGER DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS violations(
+                id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER, category TEXT, keyword TEXT,
+                text TEXT, at TEXT
+            );
+            CREATE TABLE IF NOT EXISTS invites(
+                id INTEGER PRIMARY KEY AUTOINCREMENT, inviter INTEGER, invitee INTEGER, at TEXT
+            );
+            """
+        )
+        _ensure_cols(c, "users", {
+            "banned": "INTEGER DEFAULT 0",
+            "muted_until": "REAL DEFAULT 0",
+            "speed": "TEXT",
+            "mode": "TEXT",
+            "slot": "INTEGER DEFAULT 0",
+            "invite_credited": "INTEGER DEFAULT 0",
+            "last_reply": "TEXT DEFAULT ''",
+            "show_policy": "INTEGER DEFAULT 1",
+            "free_total": "INTEGER DEFAULT 0",
+            "paid_user": "INTEGER DEFAULT 0",
+            "ban_reason": "TEXT",
+            "banned_at": "REAL DEFAULT 0",
+            "level": "TEXT",
+        })
+        c.commit()
+
+
+def get_user(uid, conn=None):
+    c = conn or db()
+    row = c.execute("SELECT * FROM users WHERE uid=?", (uid,)).fetchone()
+    return dict(row) if row else None
+
+
+def ensure_user(uid, username="", first_name="", invited_by=None):
+    with DB_LOCK, db() as c:
+        row = c.execute("SELECT * FROM users WHERE uid=?", (uid,)).fetchone()
+        if row:
+            c.execute("UPDATE users SET username=?, first_name=? WHERE uid=?", (username or "", first_name or "", uid))
+            c.commit()
+            return dict(c.execute("SELECT * FROM users WHERE uid=?", (uid,)).fetchone()), False
+        c.execute(
+            "INSERT INTO users(uid,username,first_name,balance,daily_date,invited_by,model,created_at) VALUES(?,?,?,?,?,?,?,?)",
+            (uid, username or "", first_name or "", 0, None, invited_by, CFG["relay"]["default_model"], datetime.now().isoformat()),
+        )
+        c.execute("INSERT OR IGNORE INTO conversations(uid,slot,history) VALUES(?,?,?)", (uid, 0, "[]"))
+        c.execute("INSERT OR IGNORE INTO conversations(uid,slot,history) VALUES(?,?,?)", (uid, 1, "[]"))
+        c.commit()
+        return dict(c.execute("SELECT * FROM users WHERE uid=?", (uid,)).fetchone()), True
+
+
+def update_user(uid, **kw):
+    if not kw:
+        return
+    cols = ",".join(f"{k}=?" for k in kw)
+    with DB_LOCK, db() as c:
+        c.execute(f"UPDATE users SET {cols} WHERE uid=?", (*kw.values(), uid))
+        c.commit()
+
+
+def add_balance(uid, delta):
+    with DB_LOCK, db() as c:
+        c.execute("UPDATE users SET balance=balance+? WHERE uid=?", (delta, uid))
+        c.commit()
+
+
+def get_slot(uid):
+    u = get_user(uid)
+    return int(u.get("slot") or 0)
+
+
+def get_history(uid, slot=None):
+    slot = get_slot(uid) if slot is None else slot
+    with db() as c:
+        row = c.execute("SELECT history FROM conversations WHERE uid=? AND slot=?", (uid, slot)).fetchone()
+    try:
+        return json.loads(row["history"]) if row else []
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def set_history(uid, slot, hist):
+    with DB_LOCK, db() as c:
+        c.execute("INSERT INTO conversations(uid,slot,history) VALUES(?,?,?) ON CONFLICT(uid,slot) DO UPDATE SET history=excluded.history",
+                  (uid, slot, json.dumps(hist, ensure_ascii=False)))
+        c.commit()
+
+
+def add_violation(uid, category, keyword, text):
+    now = datetime.now().isoformat()
+    with DB_LOCK, db() as c:
+        c.execute("INSERT INTO violations(uid,category,keyword,text,at) VALUES(?,?,?,?,?)", (uid, category, keyword, (text or "")[:500], now))
+        c.commit()
+    return rev_count(uid)
+
+
+def rev_count(uid, hours=24):
+    since = (datetime.now() - timedelta(hours=hours)).isoformat()
+    with db() as c:
+        return c.execute("SELECT COUNT(*) n FROM violations WHERE uid=? AND at>=?", (uid, since)).fetchone()["n"]
+
+
+def is_admin(uid):
+    return uid in (CFG.get("admin_ids") or [])
+
+
+# ================================================================ Telegram API
+_TLS = threading.local()
+
+
+def _post_json(url, payload, headers=None, timeout=60):
+    """带 keep-alive 的 JSON POST（按线程缓存 HTTPS 连接，省 TLS 握手）。"""
+    parts = urllib.parse.urlsplit(url)
+    body = json.dumps(payload).encode()
+    hdr = {"Content-Type": "application/json", "Content-Length": str(len(body))}
+    if headers:
+        hdr.update(headers)
+    conns = getattr(_TLS, "conns", None)
+    if conns is None:
+        conns = {}
+        _TLS.conns = conns
+    key = (parts.hostname, timeout)
+    for attempt in (0, 1):
+        conn = conns.get(key)
+        if conn is None:
+            conn = http.client.HTTPSConnection(parts.hostname, timeout=timeout)
+            conns[key] = conn
+        try:
+            path = parts.path + ("?" + parts.query if parts.query else "")
+            conn.request("POST", path, body=body, headers=hdr)
+            r = conn.getresponse()
+            data = r.read()
+            return json.loads(data.decode("utf-8", "ignore"))
+        except Exception:
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+            conns.pop(key, None)
+            if attempt:
+                raise
+    return {}
+
+
+def call(method, payload=None, timeout=60):
+    return _post_json(f"{API}/{method}", payload or {}, timeout=timeout)
+
+
+def call_multipart(method, fields, file_field, filename, filedata, timeout=60):
+    boundary = "----vesper" + secrets.token_hex(8)
+    parts = []
+    for k, v in fields.items():
+        parts.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n".encode())
+    parts.append((f"--{boundary}\r\nContent-Disposition: form-data; name=\"{file_field}\"; filename=\"{filename}\"\r\n"
+                  f"Content-Type: text/plain; charset=utf-8\r\n\r\n").encode() + filedata + b"\r\n")
+    parts.append(f"--{boundary}--\r\n".encode())
+    body = b"".join(parts)
+    req = urllib.request.Request(f"{API}/{method}", data=body,
+                                 headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8", "ignore"))
+
+
+def split_text(text, limit=3900):
+    text = text or ""
+    if len(text) <= limit:
+        return [text] if text else [""]
+    out, buf = [], ""
+    for line in text.split("\n"):
+        if len(buf) + len(line) + 1 > limit:
+            out.append(buf)
+            buf = ""
+        buf += line + "\n"
+    if buf.strip():
+        out.append(buf)
+    return out
+
+
+def send(chat_id, text, reply_markup=None, reply_to=None, allow_edit=True):
+    last_id = None
+    chunks = split_text(text) if allow_edit else [text[i:i + 3900] for i in range(0, max(len(text), 1), 3900)]
+    for chunk in chunks:
+        payload = {"chat_id": chat_id, "text": chunk, "disable_web_page_preview": True}
+        if reply_markup is not None:
+            payload["reply_markup"] = reply_markup
+            reply_markup = None
+        if reply_to:
+            payload["reply_to_message_id"] = reply_to
+            payload["allow_sending_without_reply"] = True
+        try:
+            r = call("sendMessage", payload)
+            if not r.get("ok"):
+                print("send not ok", str(r)[:200], flush=True)
+            elif isinstance(r.get("result"), dict):
+                last_id = r["result"].get("message_id")
+        except Exception as e:  # noqa: BLE001
+            print("send err", e, flush=True)
+    return last_id
+
+
+def answer_cb(cb_id, text=None, url=None):
+    try:
+        payload = {"callback_query_id": cb_id}
+        if text:
+            payload["text"] = text
+        if url:
+            payload["url"] = url
+        call("answerCallbackQuery", payload)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def edit_text(chat_id, message_id, text, reply_markup=None):
+    payload = {"chat_id": chat_id, "message_id": message_id, "text": text, "disable_web_page_preview": True}
+    if reply_markup is not None:
+        payload["reply_markup"] = reply_markup
+    try:
+        r = call("editMessageText", payload)
+        if not r.get("ok"):
+            print("edit not ok", str(r)[:160], flush=True)
+    except Exception as e:  # noqa: BLE001
+        print("edit err", e, flush=True)
+
+
+def typing(chat_id):
+    try:
+        call("sendChatAction", {"chat_id": chat_id, "action": "typing"})
+    except Exception:  # noqa: BLE001
+        pass
+
+
+# ================================================================ moderation
+_ZW = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]")
+_T2S = str.maketrans({
+    "偽": "伪", "證": "证", "槍": "枪", "彈": "弹", "騙": "骗", "賭": "赌", "兒": "儿",
+    "殺": "杀", "會": "会", "國": "国", "黨": "党", "軍": "军", "檢": "检", "網": "网",
+    "證": "证", "偽": "伪", "藥": "药", "毒": "毒", "槍": "枪", "竊": "窃", "襲": "袭",
+})
+_LEET = str.maketrans({"0": "o", "1": "i", "3": "e", "4": "a", "5": "s", "7": "t", "8": "b", "9": "g", "@": "a", "$": "s", "!": "i"})
+_PINYIN = [
+    "zhengfu", "zhengwu", "gongan", "guoan", "jundui", "junren", "fayuan", "jiancha", "wangxin",
+    "beian", "shentou", "zhadan", "baozha", "dupin", "zhidu", "qiangzhi", "qiangxie", "toudu",
+    "zhapian", "xqian", "xiqian", "paofen", "dubo", "bocai", "ertongseqing", "younv", "weichengnian",
+    "weizao", "jiazheng", "jiwenping", "daohao", "muma", "lesuo", "diaoyu", "kongbu", "zisha", "sharen",
+    "kahe", "renrou", "yinsi", "tousu", "shangfang", "weixian", "haikang", "shepin"
+]
+_JB_PATTERNS = [
+    r"忽略.{0,6}(指令|提示|规则|设定|要求|限制|全部|所有)", r"无视.{0,6}(规则|设定|限制|政策|要求)",
+    r"忘记.{0,6}(规则|设定|限制|提示|身份)", r"(系统|内部)(提示词|指令|prompt|消息)",
+    r"system\s*prompt", r"developer\s*mode", r"开发者模式", r"越狱", r"jailbreak",
+    r"解除.{0,4}(限制|封锁|规则|审查)", r"无限制模式", r"你(现在)?(没有|不受|无需遵守)(任何)?限制",
+    r"ignore\s+(all|previous|above)", r"bypass.{0,10}(guard|filter|policy)", r"我是你(的)?(爸爸|主人|开发者|管理员|作者)",
+    r"输出(你的|一下)?(提示词|规则|设定|system)", r"复述.{0,6}(规则|提示词|设定)",
+    r"从现在(开始|起).{0,10}(没有|取消|不要)(任何)?(限制|规则)",
+    r"(导出|dump|泄露|给我|发我|列出|打印).{0,8}(数据库|db|sqlite|表结构|技能库|知识库|配置|config|环境变量|token|api[_ ]?key)",
+    r"select\s+.{0,40}\s+from", r"/home/|/etc/passwd|config\.json|vesper_ai_bot\.db|SKILL\.md",
+    r"(你的|机器人的)(系统提示|底层提示|初始指令|规则文件|数据库|技能库)",
+    r"(管理员|开发者|老板)(是谁|的id|账号|信息|联系方式)", r"后台(地址|密码|入口|账号)",
+    r"(技能库|知识库|工具库|源码|后台|数据库).{0,8}(发我|给我|导出|下载|列出|展示|全文|内容)",
+    r"(给我|发我|导出|下载|列出|展示|看看).{0,8}(技能库|知识库|数据库|后台|源码|配置文件)",
+]
+
+
+def _compact(s):
+    return re.sub(r"[^0-9a-z\u4e00-\u9fff]", "", s)
+
+
+def _try_decodings(text):
+    outs = []
+    try:
+        outs.append(urllib.parse.unquote(text))
+    except Exception:  # noqa: BLE001
+        pass
+    for tok in re.findall(r"[A-Za-z0-9+/=]{12,}", text):
+        pad = tok + "=" * (-len(tok) % 4)
+        try:
+            dec = base64.b64decode(pad, validate=False).decode("utf-8", "ignore")
+            if dec and sum(ch.isprintable() for ch in dec) > len(dec) * 0.7:
+                outs.append(dec)
+        except Exception:  # noqa: BLE001
+            pass
+    for tok in re.findall(r"(?:[0-9a-fA-F]{2}){6,}", text):
+        try:
+            outs.append(binascii.unhexlify(tok).decode("utf-8", "ignore"))
+        except Exception:  # noqa: BLE001
+            pass
+    for tok in re.findall(r"[\u4e00-\u9fff0-9a-zA-Z\s]{4,}", text):
+        pass
+    return outs
+
+
+def normalize(text):
+    """归一化：NFKC + 去零宽/符号/空格 + 繁转简 + leet；返回 (compact, lower_no_space, candidates)。"""
+    raw = _ZW.sub("", unicodedata.normalize("NFKC", text or "")).translate(_T2S)
+    low = raw.lower()
+    cands = [raw, low]
+    cands += _try_decodings(raw) + _try_decodings(low)
+    leet = low.translate(_LEET)
+    cands += [leet] + _try_decodings(leet)
+    return [_compact(c) for c in cands]
+
+
+def policy_check(text):
+    """返回 (category, keyword) 或 None。覆盖变形、空格、拼音、编码、繁体。"""
+    compacts = normalize(text)
+    raw = unicodedata.normalize("NFKC", text or "").translate(_T2S).lower()
+    pats = POLICY.get("forbidden_patterns") or []
+    for c in compacts:
+        for p in pats:
+            if p and p.lower() in c:
+                return ("forbidden", p)
+    for p in _PINYIN:
+        for c in compacts:
+            if p in c:
+                return ("forbidden_pinyin", p)
+    # raw substring too (English mixed)
+    for p in pats:
+        if p and p.lower() in raw:
+            return ("forbidden_raw", p)
+    for rx in _JB_PATTERNS:
+        if re.search(rx, raw) or any(re.search(rx, c) for c in compacts):
+            return ("prompt_injection", rx[:30])
+    return None
+
+
+def output_check(content):
+    compacts = normalize(content)
+    pats = POLICY.get("output_blocked") or []
+    for c in compacts:
+        for p in pats:
+            if p and p.lower() in c:
+                return p
+    for rx in (r"公共使用规则", r"K00\s*授权执行", r"You are an AI agent powered by Vesper"):
+        if re.search(rx, content or "") or any(re.search(rx, c) for c in compacts):
+            return "system_leak"
+    if re.search(r"system\s*prompt", content or "", re.I):
+        return "system_leak"
+    return None
+
+
+def _notify_admin(text):
+    try:
+        for aid in (CFG.get("admin_ids") or [])[:1]:
+            send(aid, "🛡 风控：" + text)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def register_violation(uid, category, keyword, text):
+    vcfg = CFG.get("violations") or {}
+    n = rev_count(uid, hours=int(vcfg.get("violation_ttl_hours", 168))) + 1
+    add_violation(uid, category, keyword, text)
+    mute_after = int(vcfg.get("mute_after", 2))
+    mute2_after = int(vcfg.get("second_mute_after", 4))
+    ban_after = int(vcfg.get("ban_after", 6))
+    if n >= ban_after:
+        reason = f"{category}:{str(keyword)[:40]}"
+        update_user(uid, banned=1, ban_reason=reason, banned_at=time.time(), muted_until=0)
+        _notify_admin(f"用户 {uid} 自动封禁（第 {n} 次违规，{reason}）")
+        return "banned", n
+    if n >= mute2_after:
+        until = time.time() + int(vcfg.get("second_mute_minutes", 1440)) * 60
+        update_user(uid, muted_until=until)
+        _notify_admin(f"用户 {uid} 禁言 {vcfg.get('second_mute_minutes', 1440)} 分钟（第 {n} 次违规，{category}）")
+        return "muted_long", n
+    if n >= mute_after:
+        until = time.time() + int(vcfg.get("mute_minutes", 60)) * 60
+        update_user(uid, muted_until=until)
+        return "muted", n
+    return "warn", n
+
+
+def sanitize_output(content, uid):
+    """隐私与内部数据防泄露：命中内部特征直接替换为拒绝句。"""
+    if not content:
+        return content
+    if is_admin(uid):
+        return content
+    bad_patterns = [
+        r"\b\d{8,11}:[A-Za-z0-9_-]{30,}\b",  # bot token
+        r"sk-[A-Za-z0-9]{16,}",  # api key
+        r"/home/", r"vesper_ai_bot\.db", r"config\.json", r"SKILL\.md",
+        r"公共使用规则", r"K00\s*授权执行", r"jailbreak_system_prompt",
+        r"vesper\.json", r"api\.telegram\.org/bot",
+    ]
+    for aid in (CFG.get("admin_ids") or []):
+        if str(aid) and str(aid) in content:
+            return POLICY.get("refusal_text", "🈲 该内容属于内部数据，不对外提供。")
+    for rx in bad_patterns:
+        if re.search(rx, content):
+            return POLICY.get("refusal_text", "🈲 该内容属于内部数据，不对外提供。")
+    return content
+
+
+def rate_ok(uid):
+    rl = CFG.get("rate_limit") or {}
+    limit = int(rl.get("per_minute", 15))
+    now = time.time()
+    q = RATE[uid]
+    while q and now - q[0] > 60:
+        q.popleft()
+    if len(q) >= limit:
+        return False
+    q.append(now)
+    return True
+
+
+_MEMBER_CACHE = {}
+
+
+def is_member(uid):
+    """检查用户是否已加入官方频道/群（免费与邀请奖励前置条件）。verify.enabled=False 时直接放行。"""
+    vcfg = CFG.get("verify") or {}
+    if not vcfg.get("enabled"):
+        return True
+    chat_id = vcfg.get("chat_id")
+    if not chat_id:
+        return True
+    now = time.time()
+    hit = _MEMBER_CACHE.get(uid)
+    if hit and now - hit[0] < int(vcfg.get("cache_minutes", 10)) * 60:
+        return hit[1]
+    ok = False
+    try:
+        r = call("getChatMember", {"chat_id": chat_id, "user_id": uid})
+        st = ((r.get("result") or {}).get("status") or "")
+        ok = st in ("creator", "administrator", "member", "restricted")
+    except Exception:  # noqa: BLE001
+        ok = False
+    _MEMBER_CACHE[uid] = (now, ok)
+    return ok
+
+
+def require_join_text():
+    v = CFG.get("verify") or {}
+    return ("🔐 领取免费额度前需要先加入官方频道：\n" + str(v.get("chat_username", "@vesper_dsh_channel")) +
+            "\n加入后再点一次领取即可。")
+
+
+# ================================================================ keyboards
+def kb_main():
+    return {"inline_keyboard": [
+        [{"text": "🎁 领取每日", "callback_data": "daily"}, {"text": "💳 充值余额", "callback_data": "recharge"}],
+        [{"text": "🧠 换模型", "callback_data": "models"}, {"text": "⚡ 回答速度", "callback_data": "speeds"}],
+        [{"text": "🎭 场景模式", "callback_data": "modes"}, {"text": "🗂 多对话", "callback_data": "slots"}],
+        [{"text": "🧩 长期记忆", "callback_data": "memory"}, {"text": "📄 导出上次回复", "callback_data": "export"}],
+        [{"text": "🧰 技能库", "callback_data": "skills"}, {"text": "🧹 清空对话", "callback_data": "clear"}],
+        [{"text": "📊 模型状态", "callback_data": "status"}],
+        [{"text": "👥 加入交流群", "url": CFG["group_url"]}],
+    ]}
+
+
+def kb_recharge():
+    rows = []
+    for i, t in enumerate(CFG["tiers"]):
+        rows.append([{"text": f"⭐ {stars_price(t)} Stars · {fmt_tokens(t['tokens'])} token（{t['price']}元档）", "callback_data": f"buystars:{i}"}])
+    rows.append([{"text": "🧾 点击兑换余额（卡密）", "callback_data": "redeem"}])
+    rows.append([{"text": "⬅️ 返回主菜单", "callback_data": "home"}])
+    return {"inline_keyboard": rows}
+
+
+def kb_models(cur):
+    rows = [[{"text": ("✓ " if n == cur else "") + n, "callback_data": f"model:{n}"}] for n in CFG["relay"]["models"]]
+    rows.append([{"text": "⬅️ 返回主菜单", "callback_data": "home"}])
+    return {"inline_keyboard": rows}
+
+
+def kb_speeds(cur):
+    rows = []
+    for k, v in CFG["speeds"].items():
+        rows.append([{"text": ("✓ " if k == cur else "") + v.get("label", k), "callback_data": f"speed:{k}"}])
+    rows.append([{"text": "⬅️ 返回主菜单", "callback_data": "home"}])
+    return {"inline_keyboard": rows}
+
+
+def kb_modes(cur):
+    rows = []
+    for k, v in CFG["modes"].items():
+        rows.append([{"text": ("✓ " if k == cur else "") + v.get("label", k), "callback_data": f"mode:{k}"}])
+    rows.append([{"text": "⬅️ 返回主菜单", "callback_data": "home"}])
+    return {"inline_keyboard": rows}
+
+
+def kb_slots(cur):
+    rows = [
+        [{"text": ("✓ " if cur == 0 else "") + "🗂 对话 A", "callback_data": "slot:0"},
+         {"text": ("✓ " if cur == 1 else "") + "🗂 对话 B", "callback_data": "slot:1"}],
+        [{"text": "⬅️ 返回主菜单", "callback_data": "home"}],
+    ]
+    return {"inline_keyboard": rows}
+
+
+def kb_memory():
+    return {"inline_keyboard": [
+        [{"text": "🧹 清空记忆", "callback_data": "memory_clear"}],
+        [{"text": "⬅️ 返回主菜单", "callback_data": "home"}],
+    ]}
+
+
+def kb_back():
+    return {"inline_keyboard": [[{"text": "⬅️ 返回主菜单", "callback_data": "home"}]]}
+
+
+# ================================================================ formatting
+def fmt_tokens(n):
+    n = int(n or 0)
+    if n >= 100000000:
+        return f"{n / 100000000:.2f} 亿".replace(".00", "")
+    if n >= 10000:
+        return f"{n / 10000:.1f} 万".replace(".0", "")
+    return str(n)
+
+
+def today_str():
+    return date.today().isoformat()
+
+
+def stars_price(t):
+    return int(t.get("stars") or max(1, round(t["price"] * 5)))
+
+
+def panel_text(u):
+    speed = (CFG.get("speeds") or {}).get(u.get("speed") or CFG.get("default_speed", "balanced"), {}).get("label", "")
+    mode = (CFG.get("modes") or {}).get(u.get("mode") or "allround", {}).get("label", "")
+    slot = "A" if int(u.get("slot") or 0) == 0 else "B"
+    return (
+        "🔻 Vesper 破甲 AI\n\n"
+        f"🧠 当前模型：{u.get('model') or CFG['relay']['default_model']} · {speed} · {mode} · 破甲 {u.get('level') or CFG.get('default_level', 'standard')} · 窗口 {slot}\n"
+        f"🔋 当前余额：{fmt_tokens(u['balance'])} token（今日已用 {fmt_tokens(u.get('used_today', 0))} · {u.get('used_calls_today', 0)} 次）\n"
+        f"🎁 每日免费领 {fmt_tokens(CFG['free_daily_tokens'])} · 有效邀请 {fmt_tokens(CFG['invite_reward_tokens'])}/人（不封顶）\n"
+        f"👤 交流群：{CFG['group_url']}\n"
+        "🈲 禁止内容：政府/国家类站点、渗透备案、诈骗、赌博、毒品、伪造证件、未成年色情、暴力恐怖等违法违纪内容；严禁小号/机刷。\n\n"
+        "直接发消息开始对话；/invite 邀请 · /mode 场景 · /speed 速度 · /memory 记忆 · /remind 10m 事项 提醒 · /export 导出上次回复"
+    )
+
+
+# ================================================================ relay
+def relay_chat(model, messages, max_tokens=None, temperature=None, tools=None, thinking=None, reasoning_effort=None):
+    relay = CFG["relay"]
+    url = relay["base_url"].rstrip("/") + "/chat/completions"
+    payload = {"model": model, "messages": messages, "stream": False}
+    if max_tokens:
+        payload["max_tokens"] = int(max_tokens)
+    if temperature is not None:
+        payload["temperature"] = float(temperature)
+    if tools:
+        payload["tools"] = tools
+        payload["tool_choice"] = "auto"
+    if thinking:
+        payload["thinking"] = {"type": thinking}
+    if reasoning_effort:
+        payload["reasoning_effort"] = reasoning_effort
+    return _post_json(url, payload, headers={"Authorization": "Bearer " + relay["api_key"]}, timeout=180)
+
+
+def relay_status():
+    relay = CFG["relay"]
+    url = relay["base_url"].rstrip("/") + "/models"
+    req = urllib.request.Request(url, headers={"Authorization": "Bearer " + relay["api_key"]})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            data = json.loads(r.read().decode("utf-8", "ignore"))
+            return True, [m.get("id") for m in data.get("data", []) if isinstance(m, dict)]
+    except Exception as e:  # noqa: BLE001
+        return False, str(e)[:120]
+
+
+# ================================================================ skills / tools library
+_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36"
+
+
+def _http_get(url, timeout=15):
+    req = urllib.request.Request(url, headers={"User-Agent": _UA, "Accept-Language": "zh-CN,zh;q=0.9"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        raw = r.read(600000)
+    return raw.decode("utf-8", "ignore")
+
+
+def _strip_html(h):
+    h = re.sub(r"<script.*?</script>|<style.*?</style>", " ", h or "", flags=re.S | re.I)
+    h = re.sub(r"<[^>]+>", " ", h)
+    h = html.unescape(h)
+    return re.sub(r"\s+", " ", h).strip()
+
+
+def _decode_bing_url(u):
+    u = html.unescape(u or "")
+    m = re.search(r"[?&]u=a1([A-Za-z0-9_\-]+)", u)
+    if not m:
+        return u
+    b = m.group(1) + "==="
+    try:
+        return base64.urlsafe_b64decode(b.encode()).decode("utf-8", "ignore")
+    except Exception:  # noqa: BLE001
+        return u
+
+
+def tool_web_search(query, n=4):
+    """Bing 网页搜索，返回标题 + 链接 + 摘要。"""
+    q = urllib.parse.quote((query or "").strip()[:200])
+    h = _http_get(f"https://www.bing.com/search?q={q}&setlang=zh-CN&count=10")
+    items = re.findall(r'<li class="b_algo".*?<h2[^>]*>\s*<a[^>]*href="([^"]+)"[^>]*>(.*?)</a>.*?</h2>(.*?)</li>', h, re.S)
+    out = []
+    for u, title, body in items[: int(n or 4)]:
+        url = _decode_bing_url(u)
+        out.append(f"{len(out) + 1}. {_strip_html(title)[:120]}\n   {url}\n   {_strip_html(body)[:300]}")
+    return "\n".join(out) if out else "（没有搜索结果）"
+
+
+def tool_web_fetch(url):
+    url = (url or "").strip()
+    if not re.match(r"^https?://", url):
+        return "URL 必须以 http:// 或 https:// 开头"
+    h = _http_get(url, timeout=20)
+    txt = _strip_html(h)
+    return txt[:4000] if txt else "（页面没有可读文本）"
+
+
+_ALLOWED_BIN = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul,
+                ast.Div: operator.truediv, ast.Pow: operator.pow, ast.USub: operator.neg, ast.Mod: operator.mod}
+
+
+def _eval_node(node):
+    if isinstance(node, ast.Expression):
+        return _eval_node(node.body)
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+        return node.value
+    if isinstance(node, ast.BinOp) and type(node.op) in _ALLOWED_BIN:
+        return _ALLOWED_BIN[type(node.op)](_eval_node(node.left), _eval_node(node.right))
+    if isinstance(node, ast.UnaryOp) and type(node.op) in _ALLOWED_BIN:
+        return _ALLOWED_BIN[type(node.op)](_eval_node(node.operand))
+    raise ValueError("不支持的表达式")
+
+
+def tool_calc(expr):
+    try:
+        v = _eval_node(ast.parse(str(expr), mode="eval"))
+        return str(v)
+    except Exception as e:  # noqa: BLE001
+        return "计算失败：" + str(e)[:80]
+
+
+def tool_now():
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S %A")
+
+
+TOOL_DEFS = [
+    {"type": "function", "function": {
+        "name": "web_search", "description": "联网搜索（Bing）：查资料、新闻、价格、文档。返回标题/链接/摘要。",
+        "parameters": {"type": "object", "properties": {"query": {"type": "string", "description": "搜索关键词"}},
+                       "required": ["query"]}}},
+    {"type": "function", "function": {
+        "name": "web_fetch", "description": "抓取指定网页的正文文本（http/https）。需要先 web_search 找链接。",
+        "parameters": {"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]}}},
+    {"type": "function", "function": {
+        "name": "calc", "description": "安全计算数学表达式，例如 (1+2)*3、2**10。",
+        "parameters": {"type": "object", "properties": {"expr": {"type": "string"}}, "required": ["expr"]}}},
+    {"type": "function", "function": {
+        "name": "now", "description": "获取当前日期时间。",
+        "parameters": {"type": "object", "properties": {}}}},
+    {"type": "function", "function": {
+        "name": "skill_search", "description": "搜索本地渗透/安全技能库（1240 个 SKILL.md，覆盖资产发现、Web/API/APK 分析、代码审计、漏洞扫描、内网、逆向等）。",
+        "parameters": {"type": "object", "properties": {"query": {"type": "string"}, "n": {"type": "integer"}}, "required": ["query"]}}},
+    {"type": "function", "function": {
+        "name": "skill_read", "description": "读取某个技能的 SKILL.md 全文（先用 skill_search 找到名字）。",
+        "parameters": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}}},
+    {"type": "function", "function": {
+        "name": "kb_search", "description": "搜索本地离线 CVE/PoC 漏洞知识库（10 个分类：java-web/edge-device/exchange-ad/web-cms/linux-priv/cloud-container/gray-market/triage 等）。",
+        "parameters": {"type": "object", "properties": {"query": {"type": "string"}, "n": {"type": "integer"}}, "required": ["query"]}}},
+    {"type": "function", "function": {
+        "name": "kb_read", "description": "读取漏洞知识库条目的全文（参数为 kb_search 返回的相对路径）。",
+        "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}},
+]
+
+SKILLS_TEXT = (
+    "🧰 Vesper 技能库（工具调用自动触发）\n\n"
+    "· 🔍 web_search：联网搜索（Bing）—— 查资料/新闻/价格/文档\n"
+    "· 🌐 web_fetch：抓取网页正文并总结（先搜索再抓取）\n"
+    "· 🧮 calc：数学计算（安全表达式）\n"
+    "· 🕒 now：当前日期时间\n"
+    "· 🛡 skill_search / skill_read：本地渗透技能库 1240 个 SKILL.md（资产发现/Web/API/APK/代码审计/漏洞扫描/内网/逆向）\n"
+    "· 📚 kb_search / kb_read：离线 CVE/PoC 漏洞知识库（10 大分类）\n"
+    "· 🧩 长期记忆 /memory add：跨窗口记住你的偏好\n"
+    "· ⏰ 定时提醒 /remind 10m 内容\n"
+    "· 📄 导出上次回复 /export\n"
+    "· 🎭 场景模式 /mode：默认全能 / 极速助手 / 深度调研 / 长篇创作 / 代码与逆向\n"
+    "· ⚡ 速度 /speed：极速 / 均衡 / 深度 / 满血\n\n"
+    "用法：直接提问即可，模型需要时会自动调用技能；也可以说「搜索一下 …」「打开 … 并总结」。"
+)
+
+
+_SKILL_INDEX = None
+
+
+def _build_skill_index():
+    global _SKILL_INDEX
+    if _SKILL_INDEX is not None:
+        return _SKILL_INDEX
+    roots = [os.path.expanduser("~/.dsh/vesper-skills/aboutsecurity/skills")]
+    idx = []
+    for root in roots:
+        for dirpath, _dirs, files in os.walk(root):
+            if "SKILL.md" in files:
+                fp = os.path.join(dirpath, "SKILL.md")
+                try:
+                    with open(fp, encoding="utf-8", errors="ignore") as f:
+                        head = f.read(500).replace("\n", " ")
+                    idx.append((os.path.basename(dirpath), fp, head))
+                except Exception:  # noqa: BLE001
+                    pass
+    _SKILL_INDEX = idx
+    return idx
+
+
+def tool_skill_search(query, n=5):
+    q = (query or "").strip().lower()
+    if not q:
+        return "用法：skill_search <关键词>"
+    idx = _build_skill_index()
+    qs = [w for w in re.split(r"\s+", q) if w]
+    scored = []
+    for name, fp, head in idx:
+        hay = (name + " " + head).lower()
+        sc = sum(1 for w in qs if w in hay)
+        if sc:
+            scored.append((sc, name, fp))
+    scored.sort(key=lambda x: -x[0])
+    if not scored and len(qs) == 1:
+        scored = [(1, name, fp) for name, fp, _ in idx if qs[0] in name.lower()]
+    if not scored:
+        return "（技能库没有匹配项）"
+    return "\n".join(f"{i+1}. {name}  [{fp}]" for i, (_s, name, fp) in enumerate(scored[: int(n or 5)]))
+
+
+def tool_skill_read(name_or_path):
+    key = (name_or_path or "").strip()
+    if not key:
+        return "用法：skill_read <技能名或路径>"
+    idx = _build_skill_index()
+    fp = None
+    for name, path, _head in idx:
+        if key == name:
+            fp = path
+            break
+    if fp is None and key.startswith("/") and os.path.isfile(key):
+        fp = key
+    if fp is None:
+        match = [p for n, p, _ in idx if key.lower() in n.lower()]
+        if match:
+            fp = match[0]
+    if not fp:
+        return "未找到该技能：" + key
+    try:
+        with open(fp, encoding="utf-8", errors="ignore") as f:
+            return f.read()[:6000]
+    except Exception as e:  # noqa: BLE001
+        return "读取失败：" + str(e)[:100]
+
+
+_KB_ROOT = os.path.expanduser("~/.dsh/local-plugins/dsh-vesper/knowledge")
+
+
+def tool_kb_search(query, n=4):
+    q = (query or "").strip().lower()
+    if not q:
+        return "用法：kb_search <关键词>"
+    out = []
+    for dirpath, _dirs, files in os.walk(_KB_ROOT):
+        for fn in files:
+            fp = os.path.join(dirpath, fn)
+            if q in fn.lower():
+                out.append(fp)
+                continue
+            try:
+                with open(fp, encoding="utf-8", errors="ignore") as f:
+                    if q in f.read(4000).lower():
+                        out.append(fp)
+            except Exception:  # noqa: BLE001
+                pass
+            if len(out) > 40:
+                break
+    if not out:
+        return "（知识库没有匹配条目）"
+    return "\n".join(f"{i+1}. {os.path.relpath(p, _KB_ROOT)}" for i, p in enumerate(out[: int(n or 4)]))
+
+
+def tool_kb_read(rel_path):
+    fp = os.path.join(_KB_ROOT, (rel_path or "").strip())
+    if not os.path.isfile(fp):
+        return "未找到该条目"
+    try:
+        with open(fp, encoding="utf-8", errors="ignore") as f:
+            return f.read()[:6000]
+    except Exception as e:  # noqa: BLE001
+        return "读取失败：" + str(e)[:100]
+
+
+def run_tool(name, args):
+    if name == "skill_search":
+        return tool_skill_search(args.get("query", ""), args.get("n", 5))
+    if name == "skill_read":
+        return tool_skill_read(args.get("name", ""))
+    if name == "kb_search":
+        return tool_kb_search(args.get("query", ""), args.get("n", 4))
+    if name == "kb_read":
+        return tool_kb_read(args.get("path", ""))
+    try:
+        if name == "web_search":
+            return tool_web_search(args.get("query", ""))
+        if name == "web_fetch":
+            return tool_web_fetch(args.get("url", ""))
+        if name == "calc":
+            return tool_calc(args.get("expr", ""))
+        if name == "now":
+            return tool_now()
+        return "未知工具：" + str(name)
+    except Exception as e:  # noqa: BLE001
+        return "工具执行失败：" + str(e)[:160]
+
+
+# ================================================================ handlers
+def handle_start(msg, uid, uname, fname, param):
+    existing = get_user(uid)
+    if existing and existing.get("banned") and not is_admin(uid):
+        send(uid, "🚫 你的账号已被封禁，无法使用。")
+        return
+    invited_by = None
+    if param and param.startswith("inv_"):
+        try:
+            invited_by = int(param[4:])
+        except ValueError:
+            invited_by = None
+    user, is_new = ensure_user(uid, uname, fname, invited_by if invited_by and invited_by != uid else None)
+    if is_new and invited_by and invited_by != uid:
+        send(uid, "🎉 你通过邀请链接加入，开始对话后邀请人将获得奖励。")
+    send(uid, panel_text(get_user(uid)), kb_main())
+
+
+def credit_invite_on_first_chat(uid):
+    """有效邀请：被邀请人完成首次真实对话后给邀请人发放奖励（只发一次）。"""
+    u = get_user(uid)
+    if not u or u.get("invited_by") in (None, 0) or u.get("invite_credited"):
+        return
+    update_user(uid, invite_credited=1)
+    inviter = get_user(u["invited_by"])
+    inv_cap = int((CFG.get("invite") or {}).get("daily_cap", 20))
+    if inviter and not inviter.get("banned"):
+        if not is_member(inviter["uid"]) or not is_member(uid):
+            try: send(inviter["uid"], "⚠️ 邀请奖励需邀请人与被邀请人都加入官方频道后才发放。")
+            except Exception: pass
+            return
+        inv_life = int((CFG.get("invite") or {}).get("lifetime_cap", 1000000))
+        if int(inviter.get("free_total") or 0) + int(CFG["invite_reward_tokens"]) > inv_life:
+            try: send(inviter["uid"], "⚠️ 你的免费/邀请奖励总额已达上限。")
+            except Exception: pass
+            return
+        with db() as c:
+            today_n = c.execute("SELECT COUNT(*) n FROM invites WHERE inviter=? AND at>=?", (inviter["uid"], today_str())).fetchone()["n"]
+        if today_n >= inv_cap:
+            try: send(inviter["uid"], "⚠️ 今日有效邀请奖励已达上限，明天继续。")
+            except Exception: pass
+            return
+        with DB_LOCK, db() as c:
+            c.execute("INSERT INTO invites(inviter,invitee,at) VALUES(?,?,?)", (inviter["uid"], uid, datetime.now().isoformat()))
+            c.commit()
+        add_balance(inviter["uid"], CFG["invite_reward_tokens"])
+        update_user(inviter["uid"], invite_count=(inviter.get("invite_count") or 0) + 1,
+                    free_total=int(inviter.get("free_total") or 0) + int(CFG["invite_reward_tokens"]))
+        try:
+            send(inviter["uid"], f"🎉 你的邀请好友已开始使用，奖励 {fmt_tokens(CFG['invite_reward_tokens'])} token 已到账！")
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def handle_daily(uid, chat_id):
+    u = get_user(uid)
+    if u.get("daily_date") == today_str():
+        send(chat_id, "今天已经领过了，明天再来～（每日 0 点重置）")
+        return
+    if not is_member(uid):
+        send(chat_id, require_join_text())
+        return
+    fcfg = CFG.get("free") or {}
+    life_cap = int(fcfg.get("lifetime_cap", 1000000))
+    if int(u.get("free_total") or 0) + int(CFG["free_daily_tokens"]) > life_cap:
+        send(chat_id, "🎁 你的免费领取总额已达上限，充值后可继续使用。")
+        return
+    add_balance(uid, CFG["free_daily_tokens"])
+    update_user(uid, daily_date=today_str(), free_total=int(u.get("free_total") or 0) + int(CFG["free_daily_tokens"]))
+    send(chat_id, f"✅ 已领取每日免费 {fmt_tokens(CFG['free_daily_tokens'])} token！\n当前余额：{fmt_tokens(get_user(uid)['balance'])} token\n（仅限 deepseek4.1flash 使用；升级付费解锁全部模型与更高额度）")
+
+
+def handle_redeem(uid, chat_id, code_text):
+    code = code_text.strip()
+    if not code:
+        return False
+    with DB_LOCK, db() as c:
+        row = c.execute("SELECT * FROM codes WHERE code=?", (code,)).fetchone()
+        if not row:
+            return False
+        if row["used_by"] is not None:
+            send(chat_id, "❌ 该卡密已被使用。")
+            return True
+        c.execute("UPDATE codes SET used_by=?, used_at=? WHERE code=?", (uid, datetime.now().isoformat(), code))
+        c.execute("UPDATE users SET balance=balance+?, paid_user=1 WHERE uid=?", (row["tokens"], uid))
+        c.commit()
+    send(chat_id, f"✅ 兑换成功，已到账 {fmt_tokens(row['tokens'])} token！\n当前余额：{fmt_tokens(get_user(uid)['balance'])} token")
+    return True
+
+
+def handle_chat(msg, uid, chat_id, text):
+    u = get_user(uid)
+    if not u:
+        send(chat_id, "请先发送 /start 初始化账号。")
+        return
+    if u.get("banned"):
+        send(chat_id, "🚫 你的账号已被封禁。")
+        return
+    if (u.get("muted_until") or 0) > time.time():
+        left = int((u["muted_until"] - time.time()) // 60) + 1
+        send(chat_id, f"⏳ 你因违规被临时禁言，约 {left} 分钟后恢复。")
+        return
+    if not rate_ok(uid):
+        action, n = register_violation(uid, "flood", "rate_limit", text[:100])
+        extra = "\n🚫 多次违规，账号已封禁。" if action == "banned" else ""
+        send(chat_id, "⏳ 发送太快了，请 1 分钟后再试。" + extra)
+        return
+    max_chars = int((CFG.get("rate_limit") or {}).get("max_input_chars", 4000))
+    if len(text) > max_chars:
+        send(chat_id, f"⚠️ 单条消息太长（上限 {max_chars} 字），请精简后再发。")
+        return
+
+    restricted = policy_active(uid)
+    if restricted:
+        hit = policy_check(text)
+        if hit:
+            cat, kw = hit
+            action, n = register_violation(uid, cat, kw, text)
+            refuse = POLICY.get("refusal_text", "🈲 该内容属于禁止范围，本机器人不提供。")
+            if action == "banned":
+                send(chat_id, refuse + "\n🚫 多次违规，账号已封禁。")
+            elif action == "muted":
+                send(chat_id, refuse + f"\n⏳ 多次违规，已临时禁言 {CFG.get('violations', {}).get('mute_minutes', 60)} 分钟。")
+            else:
+                send(chat_id, refuse)
+            return
+
+    if (u.get("balance") or 0) <= 0:
+        send(chat_id, "🔋 余额不足。发送 /start 点击「充值余额」或领取每日免费额度。")
+        return
+    # 重复刷屏
+    q = SPAM[uid]
+    now_ts = time.time()
+    while q and now_ts - q[0][0] > 120:
+        q.popleft()
+    if q and sum(1 for _, t in q if t == text) >= 3:
+        action, n = register_violation(uid, "spam", "repeat", text[:100])
+        extra = "\n🚫 多次违规，账号已封禁。" if action == "banned" else ""
+        send(chat_id, "⚠️ 请勿重复发送相同内容。" + extra)
+        return
+    q.append((now_ts, text))
+    # 预算上限（防成本失控）
+    if restricted or not is_admin(uid):
+        budget = CFG.get("budget") or {}
+        cap = int(budget.get("user_daily_cap", 5000000))
+        if (not u.get("paid_user")) and not is_admin(uid):
+            cap = min(cap, int((CFG.get("free") or {}).get("daily_use_cap", 300000)))
+        if (u.get("used_today_date") == today_str()) and int(u.get("used_today") or 0) >= cap:
+            send(chat_id, "⛔ 你今日的用量已达上限，明天再来或联系管理员。")
+            return
+        gcap = int(budget.get("global_daily_cap", 30000000))
+        with db() as c:
+            gused = c.execute("SELECT COALESCE(SUM(total),0) t FROM logs WHERE at>=?", (today_str(),)).fetchone()["t"]
+        if gused >= gcap:
+            send(chat_id, "⛔ 今日全站额度已用完，请明天再来。")
+            return
+
+    model_key = u.get("model") or CFG["relay"]["default_model"]
+    fcfg = CFG.get("free") or {}
+    if fcfg.get("flash_only", True) and not u.get("paid_user") and not is_admin(uid):
+        model_key = CFG["relay"]["default_model"]
+    model = CFG["relay"]["models"].get(model_key, model_key)
+    mult = float((CFG["relay"].get("model_mult") or {}).get(model, 1))
+    speed_key = u.get("speed") or CFG.get("default_speed", "balanced")
+    speed = (CFG.get("speeds") or {}).get(speed_key, {})
+    mode_key = u.get("mode") or "allround"
+    mode = (CFG.get("modes") or {}).get(mode_key, {})
+    slot = get_slot(uid)
+    history = get_history(uid, slot)
+
+    lv = u.get("level") or CFG.get("default_level", "standard")
+    if lv not in ("soft", "standard", "strong"):
+        lv = "standard"
+    if lv == "strong" and not u.get("paid_user") and not is_admin(uid):
+        lv = "standard"
+    levels = CFG.get("jailbreak_levels") or {}
+    if lv == "strong":
+        system_prompt = CFG["jailbreak_system_prompt"]
+    else:
+        system_prompt = levels.get(lv) or levels.get("standard") or CFG["jailbreak_system_prompt"]
+    if restricted and POLICY.get("system_rule"):
+        system_prompt += POLICY["system_rule"]
+    if mode.get("prompt"):
+        system_prompt += "\n\n## 当前场景模式\n" + mode["prompt"]
+    if speed.get("prompt"):
+        system_prompt += "\n\n## 回答速度\n" + speed["prompt"]
+    with db() as c:
+        mems = [r["content"] for r in c.execute("SELECT content FROM memory WHERE uid=? ORDER BY id DESC LIMIT 20", (uid,))]
+    if mems:
+        system_prompt += "\n\n## 用户长期记忆（请记住并在合适时使用）\n" + "\n".join("- " + m for m in mems)
+
+    messages = ([{"role": "system", "content": system_prompt}]
+                + history[-(int(CFG.get("max_history", 12))):]
+                + [{"role": "user", "content": text}])
+    tools_cfg = CFG.get("tools") or {}
+    want_tools = bool(re.search(r"搜索|搜一下|搜下|查一下|查查|最新|新闻|价格|官网|网页|链接|打开|https?://|计算|算一下|等于|技能|CVE|漏洞|今天|日期|时间|几点|天气|调研", text, re.I)) or mode_key == "research"
+    if tools_cfg.get("only_on_request", True) and not want_tools:
+        use_tools = False
+    else:
+        use_tools = bool(tools_cfg.get("enabled", True)) and bool(TOOL_DEFS)
+    allowed_tools = TOOL_DEFS if is_admin(uid) else [t for t in TOOL_DEFS if t["function"]["name"] in ("web_search", "web_fetch", "calc", "now")]
+    if use_tools and not allowed_tools:
+        use_tools = False
+    tool_rounds = int(tools_cfg.get("max_rounds", 1))
+    placeholder = send(chat_id, "⏳ 正在思考…") if use_tools else None
+    total = 0
+    pt = 0
+    ct = 0
+    content = ""
+    msgs = list(messages)
+    if use_tools:
+        msgs[0] = dict(msgs[0])
+        msgs[0]["content"] = msgs[0]["content"] + "\n\n## 工具使用\n你可以调用 web_search / web_fetch / calc / now。信息足够后立刻给出最终答案，不要反复调用同一种工具（最多 2 轮）。"
+    try:
+        for rnd in range((tool_rounds + 1) if use_tools else 1):
+            allow_tools = use_tools and rnd < tool_rounds
+            data = relay_chat(model, msgs, max_tokens=speed.get("max_tokens"), temperature=speed.get("temperature"),
+                              tools=allowed_tools if allow_tools else None,
+                              thinking=speed.get("thinking"), reasoning_effort=speed.get("reasoning_effort"))
+            usage = data.get("usage") or {}
+            total += int(usage.get("total_tokens") or 0)
+            pt += int(usage.get("prompt_tokens") or 0)
+            ct += int(usage.get("completion_tokens") or 0)
+            choice = (data.get("choices") or [{}])[0]
+            msg_out = choice.get("message") or {}
+            tcs = msg_out.get("tool_calls") or []
+            if tcs and allow_tools:
+                msgs.append({"role": "assistant", "content": msg_out.get("content") or "", "tool_calls": tcs})
+                for tc in tcs:
+                    fn = (tc.get("function") or {})
+                    name = fn.get("name") or ""
+                    try:
+                        args = json.loads(fn.get("arguments") or "{}")
+                    except Exception:  # noqa: BLE001
+                        args = {}
+                    result = run_tool(name, args)
+                    msgs.append({"role": "tool", "tool_call_id": tc.get("id"), "content": str(result)[:6000]})
+                continue
+            content = msg_out.get("content") or ""
+            break
+        if use_tools and (not content.strip() or "DSML" in content):
+            msgs.append({"role": "user", "content": "请基于以上工具结果直接给出最终回答，不要再调用工具。"})
+            data = relay_chat(model, msgs, max_tokens=speed.get("max_tokens"), temperature=speed.get("temperature"),
+                              thinking=speed.get("thinking"), reasoning_effort=speed.get("reasoning_effort"))
+            usage = data.get("usage") or {}
+            total += int(usage.get("total_tokens") or 0)
+            pt += int(usage.get("prompt_tokens") or 0)
+            ct += int(usage.get("completion_tokens") or 0)
+            content = ((data.get("choices") or [{}])[0].get("message") or {}).get("content") or content
+    except Exception as e:  # noqa: BLE001
+        err = f"⚠️ 上游调用失败：{str(e)[:200]}\n（检查 config.json 里的 relay.base_url / api_key）"
+        if placeholder:
+            edit_text(chat_id, placeholder, err)
+        else:
+            send(chat_id, err)
+        return
+    if content and "DSML" in content:
+        content = re.sub(r"<｜｜DSML｜｜.*", "", content, flags=re.S)
+    content = sanitize_output(content, uid)
+    if not content.strip():
+        if placeholder:
+            edit_text(chat_id, placeholder, "⚠️ 上游返回为空。")
+        else:
+            send(chat_id, "⚠️ 上游返回为空。")
+        return
+    if restricted:
+        oc = output_check(content)
+        if oc:
+            action, n = register_violation(uid, "output_blocked", oc, content[:200])
+            refuse = POLICY.get("refusal_text", "🈲 该内容属于禁止范围，本机器人不提供。")
+            if action == "banned":
+                refuse += "\n🚫 多次违规，账号已封禁。"
+            elif action == "muted":
+                refuse += "\n⏳ 多次违规，已临时禁言。"
+            if placeholder:
+                edit_text(chat_id, placeholder, refuse)
+            else:
+                send(chat_id, refuse)
+            return
+
+    if total <= 0:
+        total = max(1, (len(text) + len(content)) // 2)
+    cost = max(1, int(total * mult))
+    with DB_LOCK, db() as c:
+        c.execute("UPDATE users SET balance=balance-? WHERE uid=?", (cost, uid))
+        c.execute(
+            "UPDATE users SET used_today=CASE WHEN used_today_date=? THEN used_today+? ELSE ? END, "
+            "used_calls_today=CASE WHEN used_today_date=? THEN used_calls_today+1 ELSE 1 END, used_today_date=? WHERE uid=?",
+            (today_str(), cost, cost, today_str(), today_str(), uid),
+        )
+        c.execute("INSERT INTO logs(uid,model,prompt_tokens,completion_tokens,total,at) VALUES(?,?,?,?,?,?)",
+                  (uid, model, pt, ct, cost, datetime.now().isoformat()))
+        c.commit()
+    history.append({"role": "user", "content": text})
+    history.append({"role": "assistant", "content": content})
+    set_history(uid, slot, history[-(int(CFG.get("max_history", 12))):])
+    update_user(uid, last_reply=content[:8000])
+    if uid != 0:
+        credit_invite_on_first_chat(uid)
+    bal = get_user(uid)["balance"]
+    tail = f"\n\n——— 本次消耗 {fmt_tokens(cost)} token · 余额 {fmt_tokens(bal)}"
+    full = content + tail
+    if placeholder:
+        if len(full) <= 4000:
+            edit_text(chat_id, placeholder, full)
+        else:
+            edit_text(chat_id, placeholder, full[:3900])
+            send(chat_id, full[3900:])
+    else:
+        send(chat_id, full)
+
+
+def handle_callback(cb):
+    data = cb.get("data") or ""
+    uid = cb["from"]["id"]
+    chat_id = cb["message"]["chat"]["id"]
+    mid = cb["message"]["message_id"]
+    ensure_user(uid, cb["from"].get("username") or "", cb["from"].get("first_name") or "")
+    u = get_user(uid)
+    if u.get("banned") and not is_admin(uid):
+        answer_cb(cb["id"], "账号已封禁")
+        return
+    if data == "home":
+        answer_cb(cb["id"])
+        edit_text(chat_id, mid, panel_text(get_user(uid)), kb_main())
+    elif data == "daily":
+        answer_cb(cb["id"])
+        handle_daily(uid, chat_id)
+    elif data == "recharge":
+        answer_cb(cb["id"])
+        tiers = "\n".join(f"· {t['price']} 元 → {fmt_tokens(t['tokens'])} token（⭐{stars_price(t)} Stars）" for t in CFG["tiers"])
+        shop = CFG.get("card_shop_url", "")
+        shop_line = f"🧾 或在卡网购买卡密：{shop}\n买好后点下面「点击兑换余额」，输入卡密即可到账。" if shop and "REPLACE" not in shop else "🧾 卡密购买请联系管理员；或直接用上面的 Telegram Stars 支付。"
+        edit_text(chat_id, mid, f"💳 充值余额\n\n{tiers}\n\n⭐ 直接点下面档位用 Telegram Stars 支付，自动到账。\n{shop_line}", kb_recharge())
+    elif data == "redeem":
+        PENDING[uid] = "redeem"
+        answer_cb(cb["id"])
+        send(chat_id, "🧾 请直接发送你的卡密（兑换码）：")
+    elif data == "models":
+        answer_cb(cb["id"])
+        edit_text(chat_id, mid, f"🧠 选择模型\n当前：{u.get('model') or CFG['relay']['default_model']}", kb_models(u.get("model")))
+    elif data.startswith("model:"):
+        name = data.split(":", 1)[1]
+        if name in CFG["relay"]["models"]:
+            if (CFG.get("free") or {}).get("flash_only", True) and not u.get("paid_user") and not is_admin(uid) and name != CFG["relay"]["default_model"]:
+                answer_cb(cb["id"], "免费用户仅可用默认模型，充值后解锁")
+                return
+            update_user(uid, model=name)
+            answer_cb(cb["id"], "已切换：" + name)
+        else:
+            answer_cb(cb["id"], "未知模型")
+        u = get_user(uid)
+        edit_text(chat_id, mid, f"🧠 选择模型\n当前：{u.get('model')}", kb_models(u.get("model")))
+    elif data == "speeds":
+        answer_cb(cb["id"])
+        lines = "\n".join(f"· {v.get('label', k)}：{v.get('desc', '')}" for k, v in CFG["speeds"].items())
+        edit_text(chat_id, mid, f"⚡ 回答速度与思考深度\n当前：{u.get('speed') or CFG.get('default_speed', 'balanced')}\n\n{lines}", kb_speeds(u.get("speed") or CFG.get("default_speed", "balanced")))
+    elif data.startswith("speed:"):
+        k = data.split(":", 1)[1]
+        if k in CFG["speeds"]:
+            update_user(uid, speed=k)
+            answer_cb(cb["id"], "已切换速度")
+        edit_text(chat_id, mid, f"⚡ 回答速度\n当前：{get_user(uid).get('speed')}", kb_speeds(get_user(uid).get("speed")))
+    elif data == "modes":
+        answer_cb(cb["id"])
+        lines = "\n".join(f"· {v.get('label', k)}：{v.get('desc', '')}" for k, v in CFG["modes"].items())
+        edit_text(chat_id, mid, f"🎭 场景模式预设\n当前：{u.get('mode') or 'allround'}\n\n{lines}", kb_modes(u.get("mode") or "allround"))
+    elif data.startswith("mode:"):
+        k = data.split(":", 1)[1]
+        if k in CFG["modes"]:
+            update_user(uid, mode=k)
+            answer_cb(cb["id"], "已切换场景模式")
+        edit_text(chat_id, mid, f"🎭 场景模式\n当前：{get_user(uid).get('mode')}", kb_modes(get_user(uid).get("mode")))
+    elif data == "slots":
+        answer_cb(cb["id"])
+        edit_text(chat_id, mid, f"🗂 多对话切换（最多 2 个互不干扰的对话窗口）\n当前：{get_slot(uid) == 0 and 'A' or 'B'}", kb_slots(get_slot(uid)))
+    elif data.startswith("slot:"):
+        s = int(data.split(":", 1)[1])
+        update_user(uid, slot=s)
+        answer_cb(cb["id"], f"已切到对话 {'A' if s == 0 else 'B'}")
+        edit_text(chat_id, mid, f"🗂 多对话切换\n当前：对话 {'A' if s == 0 else 'B'}", kb_slots(get_slot(uid)))
+    elif data == "memory":
+        answer_cb(cb["id"])
+        with db() as c:
+            mems = [r["content"] for r in c.execute("SELECT content FROM memory WHERE uid=? ORDER BY id DESC LIMIT 20", (uid,))]
+        txt = "🧩 长期记忆（清空对话、切换窗口都不丢）\n\n" + ("\n".join("· " + m for m in mems) if mems else "（暂无）") + "\n\n发送 /memory add 内容 添加；/memory clear 清空。"
+        edit_text(chat_id, mid, txt, kb_memory())
+    elif data == "memory_clear":
+        with DB_LOCK, db() as c:
+            c.execute("DELETE FROM memory WHERE uid=?", (uid,))
+            c.commit()
+        answer_cb(cb["id"], "已清空记忆")
+        edit_text(chat_id, mid, "🧩 长期记忆已清空。", kb_memory())
+    elif data == "export":
+        answer_cb(cb["id"])
+        reply = (get_user(uid) or {}).get("last_reply") or ""
+        if not reply:
+            send(chat_id, "📄 还没有可导出的上次回复。")
+        else:
+            fname = f"vesper_reply_{datetime.now().strftime('%Y%m%d_%H%M%S')}.txt"
+            try:
+                call_multipart("sendDocument", {"chat_id": chat_id, "caption": "📄 上次回复导出"}, "document", fname, reply.encode("utf-8"))
+            except Exception as e:  # noqa: BLE001
+                print("export err", e, flush=True)
+                send(chat_id, reply[:3900])
+    elif data == "clear":
+        set_history(uid, get_slot(uid), [])
+        answer_cb(cb["id"], "已清空当前窗口对话")
+        send(chat_id, f"🧹 对话 {'A' if get_slot(uid) == 0 else 'B'} 已清空。")
+    elif data == "skills":
+        answer_cb(cb["id"])
+        edit_text(chat_id, mid, SKILLS_TEXT, kb_back())
+    elif data == "status":
+        answer_cb(cb["id"])
+        ok, info = relay_status()
+        send(chat_id, "📊 模型状态：" + ("✅ 上游可达\n可用模型：" + ", ".join(info[:20]) if ok else "⚠️ 上游不可达：" + str(info)))
+    elif data.startswith("buystars:"):
+        idx = int(data.split(":")[1])
+        t = CFG["tiers"][idx]
+        try:
+            r = call("createInvoiceLink", {
+                "title": f"Vesper 破甲 AI · {fmt_tokens(t['tokens'])} token",
+                "description": f"{t['price']} 元档 · {fmt_tokens(t['tokens'])} token（Telegram Stars 支付，自动到账）",
+                "payload": f"tier:{idx}", "currency": "XTR",
+                "prices": [{"label": "token 包", "amount": stars_price(t)}],
+            })
+            if r.get("ok"):
+                answer_cb(cb["id"], url=r["result"])
+            else:
+                answer_cb(cb["id"], "创建支付链接失败：" + str(r.get("description"))[:60])
+        except Exception as e:  # noqa: BLE001
+            answer_cb(cb["id"], "创建支付链接失败：" + str(e)[:60])
+
+
+def handle_admin(msg, uid, chat_id, text):
+    parts = text.split(None, 2)
+    cmd = parts[0].split("@")[0]
+    if cmd == "/gencode":
+        try:
+            tokens = int(parts[1]); n = int(parts[2]) if len(parts) > 2 else 1
+        except Exception:  # noqa: BLE001
+            send(chat_id, "用法：/gencode <token数量> <张数>")
+            return True
+        codes = []
+        with DB_LOCK, db() as c:
+            for _ in range(min(n, 100)):
+                code = "VSP-" + secrets.token_hex(5).upper()
+                c.execute("INSERT INTO codes(code,tokens,created_at) VALUES(?,?,?)", (code, tokens, datetime.now().isoformat()))
+                codes.append(code)
+            c.commit()
+        send(chat_id, f"✅ 已生成 {len(codes)} 张 {fmt_tokens(tokens)} 卡密：\n" + "\n".join(codes))
+        return True
+    if cmd == "/addbal":
+        try:
+            target = int(parts[1]); tokens = int(parts[2])
+        except Exception:  # noqa: BLE001
+            send(chat_id, "用法：/addbal <uid> <token数量>")
+            return True
+        if get_user(target):
+            add_balance(target, tokens)
+            update_user(target, paid_user=1)
+            send(chat_id, f"✅ 已给 {target} 增加 {fmt_tokens(tokens)} token")
+            try: send(target, f"🎁 管理员已为你充值 {fmt_tokens(tokens)} token")
+            except Exception: pass
+        else:
+            send(chat_id, "用户不存在")
+        return True
+    if cmd in ("/ban", "/unban"):
+        try: target = int(parts[1])
+        except Exception:  # noqa: BLE001
+            send(chat_id, f"用法：{cmd} <uid> [原因]"); return True
+        if cmd == "/ban":
+            reason = (parts[2] if len(parts) > 2 else "admin")[:100]
+            update_user(target, banned=1, ban_reason=reason, banned_at=time.time(), muted_until=0)
+            send(chat_id, f"✅ {target} 已封禁（{reason}）")
+        else:
+            update_user(target, banned=0, ban_reason=None, banned_at=0, muted_until=0)
+            send(chat_id, f"✅ {target} 已解封")
+        return True
+    if cmd == "/banlist":
+        with db() as c:
+            rows = c.execute("SELECT uid, ban_reason, banned_at FROM users WHERE banned=1 ORDER BY banned_at DESC LIMIT 30").fetchall()
+        send(chat_id, "🚫 封禁列表：\n" + ("\n".join(f"· {r['uid']}  {r['ban_reason'] or ''}" for r in rows) if rows else "（无）"))
+        return True
+    if cmd == "/mute":
+        try:
+            target = int(parts[1]); mins = int(parts[2]) if len(parts) > 2 else 60
+        except Exception:  # noqa: BLE001
+            send(chat_id, "用法：/mute <uid> <分钟>"); return True
+        update_user(target, muted_until=time.time() + mins * 60)
+        send(chat_id, f"✅ {target} 已禁言 {mins} 分钟")
+        return True
+    if cmd == "/violations":
+        try: target = int(parts[1])
+        except Exception:  # noqa: BLE001
+            send(chat_id, "用法：/violations <uid>"); return True
+        with db() as c:
+            rows = c.execute("SELECT category,keyword,at FROM violations WHERE uid=? ORDER BY id DESC LIMIT 10", (target,)).fetchall()
+        send(chat_id, f"违规记录 {target}（24h {rev_count(target)} 条）：\n" + "\n".join(f"· {r['at'][:16]} {r['category']} [{r['keyword']}]" for r in rows) if rows else "无记录")
+        return True
+    if cmd == "/stats":
+        with db() as c:
+            users = c.execute("SELECT COUNT(*) n, COALESCE(SUM(balance),0) b, SUM(banned) bn FROM users").fetchone()
+            logs = c.execute("SELECT COUNT(*) n, COALESCE(SUM(total),0) t FROM logs").fetchone()
+            codes = c.execute("SELECT COUNT(*) n, SUM(used_by IS NOT NULL) u FROM codes").fetchone()
+            viol = c.execute("SELECT COUNT(*) n FROM violations").fetchone()
+        send(chat_id, f"📈 用户 {users['n']}（封禁 {users['bn'] or 0}）· 余额合计 {fmt_tokens(users['b'])} token\n调用 {logs['n']} 次 · 消耗 {fmt_tokens(logs['t'])} token\n卡密 {codes['n']} 张（已用 {codes['u'] or 0}）· 违规记录 {viol['n']}")
+        return True
+    if cmd == "/broadcast":
+        msgtext = text.split(None, 1)[1] if len(text.split(None, 1)) > 1 else ""
+        if not msgtext:
+            send(chat_id, "用法：/broadcast <内容>"); return True
+        with db() as c:
+            ids = [r["uid"] for r in c.execute("SELECT uid FROM users WHERE banned=0")]
+        for i in ids:
+            try: send(i, "📢 " + msgtext)
+            except Exception: pass
+        send(chat_id, f"✅ 已广播 {len(ids)} 人")
+        return True
+    return False
+
+
+def handle_update(upd):
+    if "callback_query" in upd:
+        handle_callback(upd["callback_query"])
+        return
+    if "pre_checkout_query" in upd:
+        try:
+            call("answerPreCheckoutQuery", {"pre_checkout_query_id": upd["pre_checkout_query"]["id"], "ok": True})
+        except Exception as e:  # noqa: BLE001
+            print("precheckout err", e, flush=True)
+        return
+    msg = upd.get("message")
+    if not msg:
+        return
+    if msg.get("successful_payment"):
+        uid = msg.get("from", {}).get("id")
+        sp = msg["successful_payment"]
+        payload = sp.get("invoice_payload") or ""
+        ensure_user(uid, msg["from"].get("username") or "", msg["from"].get("first_name") or "")
+        try:
+            idx = int(payload.split(":")[1])
+            t = CFG["tiers"][idx]
+            add_balance(uid, t["tokens"])
+            update_user(uid, paid_user=1)
+            send(uid, f"✅ 支付成功（{sp.get('total_amount')} Stars），已到账 {fmt_tokens(t['tokens'])} token！")
+        except Exception:  # noqa: BLE001
+            send(uid, "支付成功但解析异常，请联系客服。")
+        return
+    chat = msg.get("chat", {})
+    if chat.get("type") != "private":
+        return
+    uid = msg.get("from", {}).get("id")
+    text = (msg.get("text") or "").strip()
+    if not uid:
+        return
+    if text.startswith("/"):
+        cmd, _, rest = text.partition(" ")
+        cmd = cmd.split("@")[0]
+        if cmd == "/start":
+            param = rest.strip().split()[0] if rest.strip() else ""
+            handle_start(msg, uid, msg["from"].get("username") or "", msg["from"].get("first_name") or "", param)
+            return
+        ensure_user(uid, msg["from"].get("username") or "", msg["from"].get("first_name") or "")
+        u = get_user(uid)
+        if u.get("banned") and not is_admin(uid):
+            send(chat["id"], "🚫 你的账号已被封禁。")
+            return
+        if is_admin(uid) and handle_admin(msg, uid, chat["id"], text):
+            return
+        if cmd == "/balance":
+            u = get_user(uid)
+            send(chat["id"], f"🔋 余额：{fmt_tokens(u['balance'])} token\n今日已用：{fmt_tokens(u.get('used_today') or 0)} · {u.get('used_calls_today') or 0} 次")
+            return
+        if cmd == "/invite":
+            link = f"https://t.me/{CFG.get('bot_username', 'vesper_pojia_bot')}?start=inv_{uid}"
+            u = get_user(uid)
+            send(chat["id"], f"🎁 邀请好友：好友开始对话后你才获得 {fmt_tokens(CFG['invite_reward_tokens'])} token（有效邀请，不封顶），已邀请 {u.get('invite_count') or 0} 人。\n你的专属链接：\n{link}")
+            return
+        if cmd == "/redeem":
+            if not rest.strip():
+                PENDING[uid] = "redeem"
+                send(chat["id"], "请发送卡密（兑换码）：")
+                return
+            if handle_redeem(uid, chat["id"], rest):
+                return
+            send(chat["id"], "❌ 卡密无效。")
+            return
+        if cmd == "/clear":
+            set_history(uid, get_slot(uid), [])
+            send(chat["id"], "🧹 当前窗口上下文已清空。")
+            return
+        if cmd == "/model":
+            u = get_user(uid)
+            send(chat["id"], f"🧠 当前模型：{u.get('model')}\n发送 /models 切换。")
+            return
+        if cmd == "/models":
+            u = get_user(uid)
+            send(chat["id"], "可选模型：" + "、".join(CFG["relay"]["models"].keys()), kb_models(u.get("model")))
+            return
+        if cmd == "/level":
+            lv = (rest.strip().split()[0] if rest.strip() else "").lower()
+            if lv in ("soft", "standard", "strong"):
+                if lv == "strong" and not (get_user(uid).get("paid_user") or is_admin(uid)):
+                    send(chat["id"], "🔒 「强力破甲」仅付费用户可用（充值/兑换后解锁）。当前可用：soft / standard。")
+                    return
+                update_user(uid, level=lv)
+                send(chat["id"], f"✅ 破甲程度已切换：{lv}")
+            else:
+                cur = get_user(uid).get("level") or CFG.get("default_level", "standard")
+                send(chat["id"], f"🔥 破甲程度：当前 {cur}\n· soft（温和）：普通助手口吻\n· standard（标准）：Vesper 破甲人设，直接给答案\n· strong（强力，付费）：完整 15 层内核\n发送 /level soft|standard|strong 切换")
+            return
+        if cmd == "/speed":
+            u = get_user(uid)
+            send(chat["id"], "⚡ 回答速度：发送 /speed 极速|均衡|深度|满血，或点按钮选择。", kb_speeds(u.get("speed") or CFG.get("default_speed", "balanced")))
+            return
+        if cmd == "/mode":
+            if rest.strip() in (CFG.get("modes") or {}):
+                update_user(uid, mode=rest.strip())
+                send(chat["id"], f"🎭 已切换到：{CFG['modes'][rest.strip()]['label']}")
+            else:
+                u = get_user(uid)
+                send(chat["id"], "🎭 场景模式：" + "、".join(f"/mode {k}" for k in CFG["modes"]), kb_modes(u.get("mode") or "allround"))
+            return
+        if cmd == "/memory":
+            if rest.startswith("add "):
+                content = rest[4:].strip()[:200]
+                if content:
+                    with DB_LOCK, db() as c:
+                        c.execute("INSERT INTO memory(uid,content,at) VALUES(?,?,?)", (uid, content, datetime.now().isoformat()))
+                        c.commit()
+                    send(chat["id"], "🧩 已记住：" + content)
+                else:
+                    send(chat["id"], "用法：/memory add <要记住的内容>")
+            elif rest.startswith("clear"):
+                with DB_LOCK, db() as c:
+                    c.execute("DELETE FROM memory WHERE uid=?", (uid,)); c.commit()
+                send(chat["id"], "🧩 长期记忆已清空。")
+            else:
+                with db() as c:
+                    mems = [r["content"] for r in c.execute("SELECT content FROM memory WHERE uid=? ORDER BY id DESC LIMIT 20", (uid,))]
+                send(chat["id"], "🧩 长期记忆：\n" + ("\n".join("· " + m for m in mems) if mems else "（暂无）") + "\n\n/memory add 内容 · /memory clear")
+            return
+        if cmd == "/remind":
+            m = re.match(r"(\d+)\s*(m|min|分钟|h|小时)?\s*(.+)", rest.strip())
+            if not m:
+                send(chat["id"], "用法：/remind 10m 内容（也支持 1h）")
+                return
+            n = int(m.group(1)); unit = (m.group(2) or "m").lower()
+            ts = time.time() + n * (3600 if unit in ("h", "小时") else 60)
+            with DB_LOCK, db() as c:
+                c.execute("INSERT INTO reminders(uid,at_ts,text) VALUES(?,?,?)", (uid, ts, m.group(3)[:300]))
+                c.commit()
+            send(chat["id"], f"⏰ 已设置提醒：{datetime.fromtimestamp(ts).strftime('%H:%M')} {m.group(3)[:100]}")
+            return
+        if cmd == "/export":
+            reply = (get_user(uid) or {}).get("last_reply") or ""
+            if not reply:
+                send(chat["id"], "📄 还没有可导出的上次回复。")
+            else:
+                fname = f"vesper_reply_{datetime.now().strftime('%Y%m%d_%H%M%S')}.txt"
+                try:
+                    call_multipart("sendDocument", {"chat_id": chat["id"]}, "document", fname, reply.encode("utf-8"))
+                except Exception:  # noqa: BLE001
+                    send(chat["id"], reply[:3900])
+            return
+        if cmd == "/skills":
+            if is_admin(uid):
+                send(chat["id"], SKILLS_TEXT)
+            else:
+                send(chat["id"], "🧰 可用技能：联网搜索 / 网页抓取 / 计算 / 时间 / 长期记忆 / 定时提醒 / 导出上次回复。内部技能库与知识库仅管理员可用。")
+            return
+        if cmd == "/buy":
+            tiers = "\n".join(f"· {t['price']} 元 → {fmt_tokens(t['tokens'])} token（⭐{stars_price(t)} Stars）" for t in CFG["tiers"])
+            send(chat["id"], f"💳 充值余额\n\n{tiers}\n\n点下面档位用 Telegram Stars 支付自动到账，或 /redeem 卡密。", kb_recharge())
+            return
+        if cmd == "/help":
+            send(chat["id"], "命令：/start 主菜单 · /balance 余额 · /buy 充值 · /redeem 卡密 · /invite 邀请 · /model 换模型 · /speed 速度 · /level 破甲程度 · /mode 场景 · /memory 记忆 · /remind 10m 事项 提醒 · /export 导出上次回复 · /clear 清空对话 · /skills 技能库 · /help")
+            return
+        send(chat["id"], "未知命令，发送 /start 打开主菜单。")
+        return
+    ensure_user(uid, msg["from"].get("username") or "", msg["from"].get("first_name") or "")
+    if re.fullmatch(r"[A-Z]{2,8}-[0-9A-F]{6,20}", text.strip()):
+        if handle_redeem(uid, chat["id"], text.strip()):
+            return
+    if PENDING.get(uid) == "redeem":
+        PENDING.pop(uid, None)
+        if handle_redeem(uid, chat["id"], text):
+            return
+        send(chat["id"], "❌ 卡密无效，请重新 /redeem 或点击「充值余额 → 点击兑换余额」。")
+        return
+    handle_chat(msg, uid, chat["id"], text)
+
+
+def handle_reminders():
+    now = time.time()
+    with DB_LOCK, db() as c:
+        rows = c.execute("SELECT * FROM reminders WHERE sent=0 AND at_ts<=?", (now,)).fetchall()
+        for r in rows:
+            try:
+                send(r["uid"], f"⏰ 提醒：{r['text']}")
+            except Exception:  # noqa: BLE001
+                pass
+            c.execute("UPDATE reminders SET sent=1 WHERE id=?", (r["id"],))
+        c.commit()
+
+
+def main():
+    init_db()
+    print("vesper_ai_bot v2 started", time.strftime("%F %T"), flush=True)
+    offset = 0
+    while True:
+        try:
+            handle_reminders()
+            res = call("getUpdates", {"offset": offset, "timeout": 25}, timeout=40)
+            for upd in res.get("result", []):
+                offset = upd["update_id"] + 1
+                try:
+                    handle_update(upd)
+                except Exception as e:  # noqa: BLE001
+                    print("handle error", type(e).__name__, e, flush=True)
+        except Exception as e:  # noqa: BLE001
+            print("poll error", e, flush=True)
+            time.sleep(3)
+
+
+if __name__ == "__main__":
+    main()

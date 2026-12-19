@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# 验证上游 key 是否可用（不打印 key 本身）
+# 用法：bin/vesper-key            检查环境里的全部上游
+#      bin/vesper-key deepseek   只查 DeepSeek 官方
+set -euo pipefail
+DIR="$(cd "$(dirname "$0")/.." && pwd)"
+ENVF="${DSH_HOME:-$HOME/.dsh}/.env"
+if [ -f "$ENVF" ]; then set -a; . "$ENVF"; set +a; fi
+who="${1:-all}"
+
+check() {
+  local name="$1" url="$2" key="$3" body="$4"
+  if [ -z "$key" ]; then echo "$name: 未配置"; return 0; fi
+  local code
+  code=$(curl -s -o /tmp/vesper-key.body -w "%{http_code}" -m 15 -X POST "$url" \
+    -H "authorization: Bearer $key" -H "content-type: application/json" -d "$body" || echo "000")
+  local msg
+  msg=$(head -c 200 /tmp/vesper-key.body | tr -d '\n')
+  case "$code" in
+    200) echo "$name: ✅ 可用（200）" ;;
+    401) echo "$name: ❌ key 无效（401）" ;;
+    402) echo "$name: ⚠️ 余额不足（402）$msg" ;;
+    429) echo "$name: ⚠️ 限流（429）$msg" ;;
+    *)   echo "$name: ⚠️ HTTP $code $msg" ;;
+  esac
+}
+
+if [ "$who" = "all" ] || [ "$who" = "deepseek" ]; then
+  check "deepseek" "${DEEPSEEK_BASE_URL:-https://api.deepseek.com}/chat/completions" \
+    "${DEEPSEEK_API_KEY:-}" '{"model":"deepseek-chat","messages":[{"role":"user","content":"ping"}],"max_tokens":8}'
+fi
+if [ "$who" = "all" ] || [ "$who" = "openrouter" ]; then
+  check "openrouter" "https://openrouter.ai/api/v1/chat/completions" \
+    "${OPENROUTER_API_KEY:-}" '{"model":"nvidia/nemotron-3-ultra-550b-a55b:free","messages":[{"role":"user","content":"ping"}],"max_tokens":8}'
+fi
+if [ "$who" = "all" ] || [ "$who" = "compat" ]; then
+  base="${OPENAI_BASE_URL:-}"
+  if [ -n "$base" ]; then
+    check "openai-compat" "${base%/}/chat/completions" "${OPENAI_API_KEY:-}" \
+      "{\"model\":\"${OPENAI_MODELS:-gpt-4o-mini}\",\"messages\":[{\"role\":\"user\",\"content\":\"ping\"}],\"max_tokens\":8}"
+  else
+    echo "openai-compat: 未配置 OPENAI_BASE_URL"
+  fi
+fi

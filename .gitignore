@@ -1,0 +1,4 @@
+node_modules/
+*.bak-*
+vesper-ledger.jsonl
+.vesper-owner.json

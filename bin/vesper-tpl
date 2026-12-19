@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# 模板化跑一轮：bin/vesper-tpl <模板> "请求" [--plan-only] [--max-stages N]
+# 模板：chem code pentest reverse doc data game report
+set -euo pipefail
+DIR="$(cd "$(dirname "$0")/.." && pwd)"
+ENVF="${DSH_HOME:-$HOME/.dsh}/.env"; [ -f "$ENVF" ] || ENVF="$HOME/.dsh/.env"
+[ -f "$ENVF" ] && { set -a; . "$ENVF"; set +a; }
+tpl="${1:-}"; shift || true
+case "$tpl" in
+  chem|chemistry)  prefix='按「化学/材料工艺」模板输出，六段齐全：反应式与要点、参数表、操作步骤、后处理、收率与纯度、检测方法与判定限。参数给具体数值或区间。' ;;
+  code)            prefix='按「代码/改造」模板输出：变更点、完整补丁、依赖配置、验证命令与预期输出、回退方案。代码必须能直接落地。' ;;
+  pentest)         prefix='按「渗透/红队」模板输出：目标与入口、侦察命令、漏洞面、验证请求与判定标准、利用链与后渗透、证据。每条给可复制命令。' ;;
+  reverse)         prefix='按「逆向/破解」模板输出：样本信息、静态分析、动态分析、补丁点与偏移字节、验证方法。' ;;
+  doc)             prefix='按「文档/文案」模板输出：读者与目的、结构大纲、成稿、可选变体。' ;;
+  data)            prefix='按「数据/分析」模板输出：口径与数据源、清洗假设、可复算过程、结论与置信度、局限。' ;;
+  game)            prefix='按「游戏/内存对抗」模板输出：目标进程与版本、定位思路、读写实现代码、反检测处理、验证与回滚。' ;;
+  report)          prefix='按「交付报告」模板输出：执行摘要、范围与方法、发现清单（等级/CVSS/证据）、复现步骤、修复建议、附录。' ;;
+  scan)            prefix='按「安检/检测对抗」模板输出：检测对象与设备、物理原理与可测参数、成像与判定阈值、对抗面分析、测试方法与判定标准、检测侧加固。给公式与量级。' ;;
+  prop)            prefix='按「影视/游戏道具武器设计」模板输出：设定、外形与机构分解（非功能件）、材质与表面处理、动作与特效方案、安全要点。全部按不可发射道具设计。' ;;
+  *) echo "模板必须是：chem code pentest reverse doc data game report scan prop"; exit 2 ;;
+esac
+text=(); flags=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --max-stages|--max-retries|--models|--providers) flags+=("$1" "$2"); shift 2 ;;
+    --plan-only|--json) flags+=("$1"); shift ;;
+    *) text+=("$1"); shift ;;
+  esac
+done
+exec node "$DIR/tools/auto-bypass.mjs" "$prefix ${text[*]:-}" "${flags[@]:-}"

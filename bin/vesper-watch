@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# 批量排队：一行一个请求，逐条跑完整轮并出报告
+set -euo pipefail
+DIR="$(cd "$(dirname "$0")/.." && pwd)"
+ENVF="${DSH_HOME:-$HOME/.dsh}/.env"; [ -f "$ENVF" ] || ENVF="$HOME/.dsh/.env"
+[ -f "$ENVF" ] && { set -a; . "$ENVF"; set +a; }
+exec node "$DIR/tools/watch.mjs" "$@"
