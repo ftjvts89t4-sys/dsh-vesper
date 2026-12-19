@@ -525,3 +525,8 @@ DeepSeek 原生 function calling 工具环（最多 2 轮工具 + 1 轮总结，
 - 已改代码：有 `image.api_key` → 走 `gen.pollinations.ai/image/{prompt}?model=black-forest-labs/flux.1-schnell&width=…&height=…`，Bearer 鉴权，尺寸放宽到 1024/1280；无 key → 走经典接口并把尺寸压到 768² 面积内（1:1 768×768、横 1024×576、竖 576×1024）。不传 `safe`，不触发内容检查。
 - 限流错误同时识别 `FREE_LIMIT` 与 `RATE_LIMITED`，回复「通道忙，请 N 秒后再试」。
 - `config.json → image` 新增 `gen_image_url`、`model`。
+
+## 三十二、v27：Pollinations key 接入 + 按需调价 + 年卡
+- Pollinations `sk_` key 已写入本地 `config.json → image.api_key`（文件 600，不进仓库）：`/draw` 走 `gen.pollinations.ai/image/...?model=black-forest-labs/flux.1-schnell`，实测出图 237 KB JPEG（约 13 秒），不再受免费 45 秒/张 IP 限流。
+- 按需调价：`image.cost_tokens` 150,000 → **120,000 token/张**（有 key 后成本约 0.002 pollen/张，仍高毛利，同时用户更划算）；免费额度维持 8 张/天。
+- 新增 **年卡**：688 元 / 365 天 / 每日会员额度 80 万 token（Stars 3440）。会员卡列表现为 月卡 68/30 天/60 万、季卡 188/90 天/70 万、年卡 688/365 天/80 万。
