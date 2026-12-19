@@ -990,6 +990,14 @@ def okpay_text(amount, ref):
     return "\n".join(lines)
 
 
+def usdt_available():
+    p = pay_cfg()
+    addr = str((p.get("usdt") or {}).get("address") or "")
+    if addr and "【" not in addr and "填写" not in addr:
+        return True
+    return bool((p.get("cryptobot") or {}).get("api_token"))
+
+
 def usdt_text(amount, ref):
     up = pay_cfg().get("usdt") or {}
     cb = pay_cfg().get("cryptobot") or {}
@@ -1245,10 +1253,13 @@ def kb_levels(cur):
 
 
 def kb_recharge():
+    row2 = [{"text": "🧾 卡密兑换", "callback_data": "redeem"}]
+    if usdt_available():
+        row2.insert(0, {"text": "🪙 USDT / CryptoBot", "callback_data": "pay:usdt"})
     return {"inline_keyboard": [
         [{"text": "⭐ Telegram Stars（自动到账）", "callback_data": "pay:stars"}, {"text": "💎 OKPay", "callback_data": "pay:okpay"}],
-        [{"text": "🪙 USDT / CryptoBot", "callback_data": "pay:usdt"}, {"text": "🧾 卡密兑换", "callback_data": "redeem"}],
-        [{"text": "🗓 会员卡（月/季/年）", "callback_data": "plans"}],
+        row2,
+        [{"text": "🗓 会员卡（月/周/季/年）", "callback_data": "plans"}],
         [{"text": "⬅️ 返回主菜单", "callback_data": "home"}],
     ]}
 
@@ -2279,6 +2290,9 @@ def handle_callback(cb):
         edit_text(chat_id, mid, "💎 OKPay 充值\n\n" + ("收款账号：" + str(op.get("receiver", "【未配置】")) if op.get("enabled", True) else "OKPay 暂未开放") + "\n选择档位生成订单号与转账说明。", kb_tiers("okpay"))
     elif data == "pay:usdt":
         answer_cb(cb["id"])
+        if not usdt_available():
+            edit_text(chat_id, mid, "🪙 USDT 充值暂未开放。\n请使用 ⭐ Telegram Stars、💎 OKPay 或 🧾 卡密。", {"inline_keyboard": [[{"text": "⬅️ 返回充值方式", "callback_data": "recharge"}]]})
+            return
         edit_text(chat_id, mid, "🪙 USDT / CryptoBot 充值\n\n选择档位：", kb_tiers("usdt"))
     elif data.startswith("okpay:"):
         idx = int(data.split(":", 1)[1])

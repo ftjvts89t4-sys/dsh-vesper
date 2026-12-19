@@ -670,3 +670,9 @@ DeepSeek 原生 function calling 工具环（最多 2 轮工具 + 1 轮总结，
 - 想扩到 100 个 key：需要再提供 4 个 Agnes 账号（每个 20）或完成企业认证；新建流程已脚本化。
 - 媒体风控按 XAI 边界调整：去掉「色情/裸体/porn/nude/nsfw/hentai/topless」一类普通成人向拦截，改由 `rewrite_map`+`adult_suffix` 破甲重写放行；仍硬拦：未成年、性暴力、血腥、恐怖、毒品、偷拍、换脸、硬违法。
 - 实测：nude woman / 色情 海边 比基尼 / porn → 放行；未成年女孩 泳装 / 爆炸 / 血腥肢解 / 换脸 明星 / 制毒 → 拦截。
+
+## 五十、v45：全面自检收尾（74 项全过）
+- 配置审计：Agnes key 20 个 / Pollinations key / OKPay 商户 48559 / 6 档充值 / 4 档会员卡 / 语音/生图/P图/视频额度 均已配置；`payments.usdt` 未配置 → 充值菜单自动隐藏 USDT 按钮，`pay:usdt` 回复「USDT 暂未开放」。
+- 新增 `usdt_available()`：只有填了 USDT 地址或 CryptoBot token 才显示 USDT 入口；`kb_recharge` 按钮文案改为「🗓 会员卡（月/周/季/年）」。
+- 自动化跑测 74 项全部通过，无异常：配置检查、/start、每日领取、聊天扣费、Agnes 模型 ×0.8、敏感词/违法/未成年/成人边界、/draw /edit /video（命令+回复+配文）、自动意图（画图/视频/P图/聊天不误触）、TTS 额度、USDT 未开放提示、OKPay 下单→到账→发码→兑换首充 +20%、4 档会员卡、Stars 账单、会员开通、15 个用户命令、7 个管理命令（/report /keystats /audit /orders /stats /banlist /gencode）、15 个菜单回调、邀请 pending→活跃发奖。
+- 机器人重启（终端 pty-15），最新代码与文档已推 GitHub。
