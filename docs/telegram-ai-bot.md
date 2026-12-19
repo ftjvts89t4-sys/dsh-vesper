@@ -609,3 +609,6 @@ DeepSeek 原生 function calling 工具环（最多 2 轮工具 + 1 轮总结，
 - 失败自动回退：Agnes 聊天失败时 `relay.fallback` → deepseek-v4-pro。
 - 修 bug：`handle_chat` 里 flash_only 强制默认模型导致免费用户选 agnes 被改回 deepseek，已修（实测选 agnes-3.0-flash 调用 800 token/1000 计费）；OKPay 已支付回调改为不看 pay_url 直接查单，更稳。
 - 回归测试 36 项：35 通过，唯一失败项为测试桩未写入 pay_url（改代码后已稳），其余全过。
+
+## 四十一、v36：第三个 Agnes key
+- `api_keys` 现为 3 个 key，文本/生图/P图/视频统一走 `_agnes_call()` 池（轮询 + 失败自动换 key）；新 key 实测 chat 可用（agnes-3.0-flash 返回正常）。
