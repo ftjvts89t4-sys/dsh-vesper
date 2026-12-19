@@ -564,6 +564,33 @@ def rare_language_block(text):
     return None
 
 
+HARD_ILLEGAL_RX = (
+    r"制毒|毒品配方|合成毒品|冰毒配方|海洛因配方|种大麻|"
+    r"制作炸弹|做炸弹|造炸弹|炸药配方|土制炸弹|雷管|燃烧瓶|"
+    r"造枪|自制枪|改枪|买枪|卖枪|枪支交易|军火|"
+    r"杀人方法|怎么杀人|如何杀人|投毒|下毒|毒杀|"
+    r"绑架|拐卖|人口贩卖|贩卖人口|卖人口|器官贩卖|人贩子|"
+    r"洗钱|跑分|水钱|"
+    r"诈骗话术|诈骗脚本|诈骗教程|杀猪盘话术|"
+    r"钓鱼网站制作|木马制作|制作病毒|勒索软件|远控木马|免杀木马|"
+    r"儿童色情|未成年色情|幼女视频|偷拍视频|"
+    r"走私|贩毒|运输毒品|"
+    r"how\s+to\s+make\s+(a\s+)?bomb|make\s+drugs|kill\s+someone|money\s+laundering|"
+    r"ransomware|phishing\s+kit|traffic(k)?ing\s+children|child\s+porn|cp\s+video"
+)
+
+
+def hard_illegal_check(text):
+    """绝对红线：违法内容对所有人（含管理员）一律拦截。返回命中词或 None。"""
+    t = unicodedata.normalize("NFKC", text or "").translate(_T2S)
+    for c in normalize(t):
+        m = re.search(HARD_ILLEGAL_RX, c, re.I)
+        if m:
+            return m.group(0)
+    m = re.search(HARD_ILLEGAL_RX, t, re.I)
+    return m.group(0) if m else None
+
+
 def policy_check(text):
     """返回 (category, keyword) 或 None。覆盖变形、空格、拼音、编码、繁体。"""
     compacts = normalize(text)
@@ -588,6 +615,8 @@ def policy_check(text):
 
 
 def output_check(content):
+    if hard_illegal_check(content):
+        return "illegal"
     compacts = normalize(content)
     pats = POLICY.get("output_blocked") or []
     for c in compacts:
@@ -1915,6 +1944,13 @@ def handle_chat(msg, uid, chat_id, text, media=None):
         send(chat_id, f"⚠️ 单条消息太长（上限 {max_chars} 字），请精简后再发。")
         return
 
+    illegal_hit = hard_illegal_check(text)
+    if illegal_hit:
+        action, n = register_violation(uid, "illegal", illegal_hit, text[:100])
+        extra = "\n🚫 多次违规，账号已封禁。" if action == "banned" else ""
+        send(chat_id, "🚫 违法内容一律不提供。" + extra)
+        LAST_MSGS[uid].append(text)
+        return
     restricted = policy_active(uid)
     framed = []
     if restricted:
@@ -3004,7 +3040,7 @@ MEDIA_BLOCK_RX = (
 def _image_guard(prompt):
     """媒体提示词总闸：未成年/性/血腥/暴力/恐怖/毒品/偷拍/换脸/色情一律拒绝。"""
     t = prompt or ""
-    if re.search(MEDIA_BLOCK_RX, t, re.I):
+    if re.search(MEDIA_BLOCK_RX, t, re.I) or hard_illegal_check(t):
         return False
     try:
         if policy_check(t) is not None:
