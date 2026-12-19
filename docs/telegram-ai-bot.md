@@ -612,3 +612,13 @@ DeepSeek 原生 function calling 工具环（最多 2 轮工具 + 1 轮总结，
 
 ## 四十一、v36：第三个 Agnes key
 - `api_keys` 现为 3 个 key，文本/生图/P图/视频统一走 `_agnes_call()` 池（轮询 + 失败自动换 key）；新 key 实测 chat 可用（agnes-3.0-flash 返回正常）。
+
+## 四十二、v37：第 4 个 Agnes key + 图生视频 + 生图模型回退链
+- `api_keys` 现有 **4 个 key**（新 key 实测 chat 200）；文本/生图/P图/视频全走同一池。
+- **图生视频**：
+  - 用法：回复一张图发 `/video 描述`，或图片配文 `/video 描述`（`/视频` 同义）。
+  - 流程：图片经 `media.pollinations.ai/upload` 上传为临时 URL → Agnes `/videos` `mode:"reference", images:[url]` → 轮询 → 下载 mp4 → **结束后删除临时上传**（finally 必删）。
+  - 实测 Agnes reference 模式参数通过校验（当前仍 `503 video_queue_full`，有位置自动出片）。
+  - 离线验证：回复图片 / 配文两种入口都正确把图片字节传给 `video_generate` 并发送视频。
+- **生图模型回退链**：`image.agnes.models = [agnes-image-2.1-flash, agnes-image-2.5-flash, agnes-image-2.0-flash]`，逐个尝试（实测 2.5-flash、2.0-flash 都能出图）；失败再走 Pollinations（flux/z-image/moss）。
+- 视频/图生视频、P图、生图共用免费额度体系：视频 1/3 条、P图 5/15 张、生图 15/20 张（免费/付费），超出 150 万 / 10 万 / 12 万 token。

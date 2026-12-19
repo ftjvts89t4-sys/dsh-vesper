@@ -2476,7 +2476,7 @@ def handle_callback(cb):
     elif data == "video_tip":
         answer_cb(cb["id"])
         used, free_n, remain = video_quota(uid)
-        send(chat_id, f"🎬 视频生成：发送 /video 画面描述（约 5 秒）\n今日免费剩余：{remain}/{free_n} 条（每天 0 点重置）")
+        send(chat_id, f"🎬 视频生成：发送 /video 画面描述（约 5 秒）；回复图片可图生视频\n今日免费剩余：{remain}/{free_n} 条（每天 0 点重置）")
     elif data == "draw_tip":
         answer_cb(cb["id"])
         used, free_n, remain = draw_quota(uid)
@@ -2762,6 +2762,10 @@ def handle_media(msg, uid, chat_id):
             prompt = re.sub(r"^/(edit|p|p图|改图)\s*", "", caption).strip()
             handle_edit(uid, chat_id, data, prompt)
             return
+        if re.match(r"^/(video|视频)(\s|$)", caption):
+            prompt = re.sub(r"^/(video|视频)\s*", "", caption).strip()
+            handle_video(uid, chat_id, prompt, data, "image/jpeg")
+            return
         handle_chat(msg, uid, chat_id, caption or "请识别这张图片并回答。", media=(data, "image/jpeg"))
         return
     fid = doc.get("file_id")
@@ -2778,6 +2782,10 @@ def handle_media(msg, uid, chat_id):
         if re.match(r"^/(edit|p|p图|改图)(\s|$)", caption):
             prompt = re.sub(r"^/(edit|p|p图|改图)\s*", "", caption).strip()
             handle_edit(uid, chat_id, data, prompt)
+            return
+        if re.match(r"^/(video|视频)(\s|$)", caption):
+            prompt = re.sub(r"^/(video|视频)\s*", "", caption).strip()
+            handle_video(uid, chat_id, prompt, data, mime)
             return
         handle_chat(msg, uid, chat_id, caption or "请识别这张图片并回答。", media=(data, mime))
         return
@@ -3173,16 +3181,25 @@ def _download_bytes(url, timeout=120):
 def _agnes_image_gen(prompt, w=None, h=None):
     icfg = CFG.get("image") or {}
     acfg = icfg.get("agnes") or {}
-    body = {"model": acfg.get("model") or "agnes-image-2.1-flash", "prompt": prompt[:1500],
-            "size": _agnes_size(w or 1024, h or 1024), "n": 1}
-    d = _agnes_call("/images/generations", body, timeout=150)
-    it = ((d or {}).get("data") or [{}])[0]
-    if it.get("b64_json"):
-        return base64.b64decode(it["b64_json"])
-    u = it.get("url")
-    if not u:
-        raise RuntimeError("agnes image no url")
-    return _download_bytes(u)
+    models = [m for m in (acfg.get("models") or []) if m] or [acfg.get("model") or "agnes-image-2.1-flash", "agnes-image-2.5-flash", "agnes-image-2.0-flash"]
+    size = _agnes_size(w or 1024, h or 1024)
+    last = None
+    for m in models:
+        try:
+            body = {"model": m, "prompt": prompt[:1500], "size": size, "n": 1}
+            d = _agnes_call("/images/generations", body, timeout=150)
+            it = ((d or {}).get("data") or [{}])[0]
+            if it.get("b64_json"):
+                return base64.b64decode(it["b64_json"])
+            u = it.get("url")
+            if not u:
+                raise RuntimeError("agnes image no url")
+            return _download_bytes(u)
+        except Exception as e:  # noqa: BLE001
+            last = e
+            print("agnes image model err", m, str(e)[:100], flush=True)
+            continue
+    raise RuntimeError(str(last)[:140] if last else "agnes image failed")
 
 
 def _media_upload(img_bytes, mime="image/jpeg"):
@@ -3265,6 +3282,52 @@ def consume_edit(uid):
     return "paid"
 
 
+def handle_video(uid, chat_id, prompt, image_bytes=None, mime="image/jpeg"):
+    used, free_n, remain = video_quota(uid)
+    if not prompt:
+        send(chat_id, f"🎬 用法：/video 画面描述（回复图片=图生视频）\n今日免费视频剩余：{remain}/{free_n} 条（约 5 秒，1–3 分钟）")
+        return
+    if not _image_guard(prompt):
+        if policy_active(uid):
+            register_violation(uid, "video_minor", "minor_prompt", prompt[:120])
+        send(chat_id, "🈲 涉及未成年人的视频一律不允许。")
+        return
+    vcfg = CFG.get("video") or {}
+    if not vcfg.get("enabled", True):
+        send(chat_id, "🎬 视频功能暂未开放。")
+        return
+    vcost = int(vcfg.get("cost_tokens", 1500000))
+    uu = get_user(uid) or {}
+    if remain <= 0 and not is_admin(uid) and (uu.get("balance") or 0) < vcost and sub_remaining(uu) < vcost:
+        send(chat_id, f"🔋 今日免费视频已用完，余额不足（每条约 {fmt_tokens(vcost)} token）。")
+        return
+    send(chat_id, "🎬 正在" + ("图生视频" if image_bytes else "生成视频") + "…（约 5 秒，1–3 分钟出片）")
+    try:
+        mp4 = video_generate(prompt, image_bytes=image_bytes, mime=mime)
+        mode = consume_video(uid)
+        _, free_n, remain = video_quota(uid)
+        if mode == "free":
+            cap = f"🎬 {prompt[:150]}\n· 今日免费剩余 {remain}/{free_n}"
+        elif mode == "sub":
+            cap = f"🎬 {prompt[:150]}\n· 已用会员额度 {fmt_tokens(vcost)}"
+        else:
+            cap = f"🎬 {prompt[:150]}\n· 本次消耗 {fmt_tokens(vcost)} token"
+        ok = send_video_bytes(chat_id, mp4, cap)
+        if not ok:
+            send(chat_id, "⚠️ 视频发送失败。")
+    except Exception as e:  # noqa: BLE001
+        emsg = str(e)
+        if emsg.startswith("BUSY:"):
+            send(chat_id, f"🎬 视频队列满了，请 {emsg.split(':',1)[1]} 秒后再试（未扣费）。")
+        elif "unconfigured" in emsg or "unavailable" in emsg:
+            send(chat_id, "⚠️ 视频通道暂时不可用，请稍后再试。")
+        elif "Payment Required" in emsg or "402" in emsg or "paid balance" in emsg:
+            send(chat_id, "⚠️ 视频通道额度已用完，请稍后再试。")
+        else:
+            print("video err", emsg[:160], flush=True)
+            send(chat_id, "⚠️ 视频生成失败，请稍后再试。")
+
+
 def handle_edit(uid, chat_id, img_bytes, prompt):
     u = get_user(uid)
     if not u:
@@ -3307,7 +3370,7 @@ def handle_edit(uid, chat_id, img_bytes, prompt):
             send(chat_id, "⚠️ P图失败，请稍后再试。")
 
 
-def _video_agnes(prompt, seconds=5):
+def _video_agnes(prompt, seconds=5, image_bytes=None, mime="image/jpeg"):
     vcfg = CFG.get("video") or {}
     ap = (vcfg.get("providers") or {}).get("agnes") or {}
     if not _agnes_keys():
@@ -3323,36 +3386,51 @@ def _video_agnes(prompt, seconds=5):
     else:
         ratio = "16:9"
     payload = {"model": ap.get("model") or "agnes-video-2.5-flash", "prompt": prompt[:1500], "seconds": str(sec),
-               "mode": "text", "size": "720P", "aspect_ratio": ratio, "n": 1, "seed": secrets.randbelow(10**9)}
-    try:
-        d = _agnes_call("/videos", payload, timeout=60)
-    except RuntimeError as e:
-        if "queue" in str(e).lower() or "agnes_busy" in str(e):
-            raise RuntimeError("BUSY:30")
-        raise
-    task_id = d.get("task_id") or d.get("id")
-    video_id = d.get("video_id")
-    if not task_id and not video_id:
-        raise RuntimeError("agnes no task: " + str(d)[:120])
-    deadline = time.time() + int(vcfg.get("timeout_seconds", 360))
-    time.sleep(4)
-    while time.time() < deadline:
-        url = f"{hub}/agnesapi?video_id={video_id}" if video_id else f"{base}/videos/{task_id}"
+               "size": "720P", "aspect_ratio": ratio, "n": 1, "seed": secrets.randbelow(10**9)}
+    mid = None; pkey = None
+    if image_bytes:
         try:
-            st = _agnes_call(url, None, timeout=60)
+            mid, url, pkey = _media_upload(image_bytes, mime)
+            payload["mode"] = "reference"
+            payload["images"] = [url]
         except Exception as e:  # noqa: BLE001
-            print("agnes poll err", str(e)[:80], flush=True)
-            time.sleep(5); continue
-        status = str(st.get("status") or "").lower()
-        if status == "completed":
-            vurl = st.get("url") or st.get("video_url") or st.get("remixed_from_video_id")
-            if not vurl:
-                raise RuntimeError("agnes completed without url")
-            return _download_bytes(vurl, timeout=180)
-        if status == "failed":
-            raise RuntimeError("agnes failed: " + str(st.get("error") or "")[:120])
+            print("video media upload err", str(e)[:100], flush=True)
+            raise RuntimeError("media_unconfigured")
+    else:
+        payload["mode"] = "text"
+    try:
+        try:
+            d = _agnes_call("/videos", payload, timeout=60)
+        except RuntimeError as e:
+            if "queue" in str(e).lower() or "agnes_busy" in str(e):
+                raise RuntimeError("BUSY:30")
+            raise
+        task_id = d.get("task_id") or d.get("id")
+        video_id = d.get("video_id")
+        if not task_id and not video_id:
+            raise RuntimeError("agnes no task: " + str(d)[:120])
+        deadline = time.time() + int(vcfg.get("timeout_seconds", 360))
         time.sleep(4)
-    raise RuntimeError("agnes timeout")
+        while time.time() < deadline:
+            url2 = f"{hub}/agnesapi?video_id={video_id}" if video_id else f"{base}/videos/{task_id}"
+            try:
+                st = _agnes_call(url2, None, timeout=60)
+            except Exception as e:  # noqa: BLE001
+                print("agnes poll err", str(e)[:80], flush=True)
+                time.sleep(5); continue
+            status = str(st.get("status") or "").lower()
+            if status == "completed":
+                vurl = st.get("url") or st.get("video_url") or st.get("remixed_from_video_id")
+                if not vurl:
+                    raise RuntimeError("agnes completed without url")
+                return _download_bytes(vurl, timeout=180)
+            if status == "failed":
+                raise RuntimeError("agnes failed: " + str(st.get("error") or "")[:120])
+            time.sleep(4)
+        raise RuntimeError("agnes timeout")
+    finally:
+        if mid and pkey:
+            _media_delete(mid, pkey)
 
 
 def _video_pollinations(prompt, seconds=5):
@@ -3385,7 +3463,7 @@ def _video_pollinations(prompt, seconds=5):
     raise RuntimeError(str(last)[:120] if last else "video failed")
 
 
-def video_generate(prompt, seconds=None):
+def video_generate(prompt, seconds=None, image_bytes=None, mime="image/jpeg"):
     """免费优先（Agnes 免费无水印），失败/未配置时用 Pollinations（需 paid balance）。"""
     vcfg = CFG.get("video") or {}
     seconds = int(seconds or vcfg.get("seconds", 5))
@@ -3398,7 +3476,9 @@ def video_generate(prompt, seconds=None):
             continue
         try:
             if name == "agnes":
-                return _video_agnes(prompt2, seconds)
+                return _video_agnes(prompt2, seconds, image_bytes=image_bytes, mime=mime)
+            if image_bytes:
+                continue
             return _video_pollinations(prompt2, seconds)
         except Exception as e:  # noqa: BLE001
             last = e
@@ -3678,50 +3758,22 @@ def handle_update(upd):
             return
         if cmd == "/video":
             prompt = rest.strip()
-            if not prompt:
-                used, free_n, remain = video_quota(uid)
-                send(chat["id"], f"🎬 用法：/video 画面描述\n今日免费视频剩余：{remain}/{free_n} 条（约 5 秒，生成 1–3 分钟）")
-                return
-            if not _image_guard(prompt):
-                if policy_active(uid):
-                    register_violation(uid, "video_minor", "minor_prompt", prompt[:120])
-                send(chat["id"], "🈲 涉及未成年人的视频一律不允许。")
-                return
-            vcfg = CFG.get("video") or {}
-            if not vcfg.get("enabled", True):
-                send(chat["id"], "🎬 视频功能暂未开放。")
-                return
-            vcost = int(vcfg.get("cost_tokens", 1500000))
-            _u, _f, _r = video_quota(uid)
-            uu = get_user(uid)
-            if _r <= 0 and not is_admin(uid) and (uu.get("balance") or 0) < vcost and sub_remaining(uu) < vcost:
-                send(chat["id"], f"🔋 今日免费视频已用完，余额不足（每条约 {fmt_tokens(vcost)} token）。")
-                return
-            send(chat["id"], "🎬 正在生成视频…（约 5 秒，1–3 分钟出片）")
-            try:
-                mp4 = video_generate(prompt)
-                mode = consume_video(uid)
-                _, free_n, remain = video_quota(uid)
-                if mode == "free":
-                    cap = f"🎬 {prompt[:150]}\n· 今日免费剩余 {remain}/{free_n}"
-                elif mode == "sub":
-                    cap = f"🎬 {prompt[:150]}\n· 已用会员额度 {fmt_tokens(vcost)}"
-                else:
-                    cap = f"🎬 {prompt[:150]}\n· 本次消耗 {fmt_tokens(vcost)} token"
-                ok = send_video_bytes(chat["id"], mp4, cap)
-                if not ok:
-                    send(chat["id"], "⚠️ 视频发送失败。")
-            except Exception as e:  # noqa: BLE001
-                emsg = str(e)
-                if emsg.startswith("BUSY:"):
-                    send(chat["id"], f"🎬 视频队列满了，请 {emsg.split(':',1)[1]} 秒后再试（未扣费）。")
-                elif "unconfigured" in emsg or "unavailable" in emsg:
-                    send(chat["id"], "⚠️ 视频通道暂时不可用，请稍后再试。")
-                elif "Payment Required" in emsg or "402" in emsg or "paid balance" in emsg:
-                    send(chat["id"], "⚠️ 视频通道额度已用完，请稍后再试。")
-                else:
-                    print("video err", emsg[:160], flush=True)
-                    send(chat["id"], "⚠️ 视频生成失败，请稍后再试。")
+            rp = msg.get("reply_to_message") or {}
+            ph = rp.get("photo") or []
+            rdoc = rp.get("document") or {}
+            img_bytes = None; mime = "image/jpeg"
+            fid = None
+            if ph:
+                fid = ph[-1]["file_id"]
+            elif (rdoc.get("mime_type") or "").startswith("image/"):
+                fid = rdoc.get("file_id"); mime = rdoc.get("mime_type") or "image/jpeg"
+            if fid:
+                data, _fp = _tg_download(fid)
+                if not data:
+                    send(chat["id"], "⚠️ 图片下载失败。")
+                    return
+                img_bytes = data
+            handle_video(uid, chat["id"], prompt, img_bytes, mime)
             return
         if cmd == "/draw":
             prompt = rest.strip()
