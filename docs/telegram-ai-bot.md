@@ -690,3 +690,10 @@ DeepSeek 原生 function calling 工具环（最多 2 轮工具 + 1 轮总结，
   - 主循环维护任务降频：`poll_okpay_orders` 每 15s、`process_invite_rewards` 每 30s、`expire_orders` 每 60s（避免外部 HTTP 阻塞 getUpdates）；
   - 频道成员校验缓存 10 → 30 分钟（`verify.cache_minutes`）。
 - 残余延迟来源：Telegram 每个 API 调用约 0.6s（一次回复至少 1 次 sendMessage），多用户同时请求仍串行处理（如需并发可上 worker 池）。
+
+## 五十三、v48：下线 Telegram Stars 支付
+- 原因：Stars 抽成狠（移动端购买 ~30% 归苹果/谷歌）、1000 颗起提、21 天冻结、经 Fragment 转 TON 再换法币，到手缩水大。
+- 已移除：充值菜单 Stars 按钮、`pay:stars`、`buystars:*` 账单、`substars:*` 会员卡账单；旧回调统一回复「⭐ Telegram Stars 支付已下线（手续费太坑），请用 💎 OKPay 或 🧾 卡密」。
+- `successful_payment` 不再入账（防旧账单误处理）。
+- 保留：`/buy`、会员卡仅 OKPay；`/redeem` 卡密；USDT 未配置仍隐藏；历史 Stars 订单数据保留在数据库。
+- 实测：充值菜单只剩 OKPay / 卡密 / 会员卡；`pay:stars`、`buystars:0`、`substars:month` 均提示已下线；`subokpay:month` 正常。

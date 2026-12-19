@@ -1286,12 +1286,12 @@ def kb_levels(cur):
 
 
 def kb_recharge():
-    row2 = [{"text": "🧾 卡密兑换", "callback_data": "redeem"}]
+    row1 = [{"text": "💎 OKPay", "callback_data": "pay:okpay"}]
     if usdt_available():
-        row2.insert(0, {"text": "🪙 USDT / CryptoBot", "callback_data": "pay:usdt"})
+        row1.append({"text": "🪙 USDT / CryptoBot", "callback_data": "pay:usdt"})
     return {"inline_keyboard": [
-        [{"text": "⭐ Telegram Stars（自动到账）", "callback_data": "pay:stars"}, {"text": "💎 OKPay", "callback_data": "pay:okpay"}],
-        row2,
+        row1,
+        [{"text": "🧾 卡密兑换", "callback_data": "redeem"}],
         [{"text": "🗓 会员卡（月/周/季/年）", "callback_data": "plans"}],
         [{"text": "⬅️ 返回主菜单", "callback_data": "home"}],
     ]}
@@ -2258,7 +2258,7 @@ def handle_callback(cb):
     elif data == "recharge":
         answer_cb(cb["id"])
         tiers = "\n".join(f"· {t['price']} 元 → {fmt_tokens(t['tokens'])} token" for t in CFG["tiers"])
-        edit_text(chat_id, mid, f"💳 充值余额\n\n{tiers}\n\n选择支付方式（⭐ Stars 自动到账 / 💎 OKPay / 🪙 USDT / 🧾 卡密）：", kb_recharge())
+        edit_text(chat_id, mid, f"💳 充值余额\n\n{tiers}\n\n选择支付方式（💎 OKPay / 🧾 卡密）：", kb_recharge())
     elif data == "plans":
         answer_cb(cb["id"])
         plans = CFG.get("subscriptions") or {}
@@ -2274,27 +2274,12 @@ def handle_callback(cb):
             answer_cb(cb["id"], "无效套餐"); return
         answer_cb(cb["id"])
         kb = {"inline_keyboard": [
-            [{"text": f"⭐ Stars {pl.get('stars', int(pl['price']*5))}", "callback_data": f"substars:{pid}"},
-             {"text": "💎 OKPay", "callback_data": f"subokpay:{pid}"}],
+            [{"text": "💎 OKPay", "callback_data": f"subokpay:{pid}"}],
             [{"text": "⬅️ 返回会员卡", "callback_data": "plans"}]]}
         edit_text(chat_id, mid, f"{pl.get('name')} ¥{pl.get('price')} / {pl.get('days')} 天\n每日会员额度 {fmt_tokens(pl.get('daily_tokens', 0))} token\n\n选择支付方式：", kb)
     elif data.startswith("substars:"):
-        pid = data.split(":", 1)[1]
-        pl = (CFG.get("subscriptions") or {}).get(pid)
-        if not pl:
-            answer_cb(cb["id"], "无效套餐"); return
-        order, err = create_sub_order(uid, "stars", pid)
-        if err:
-            answer_cb(cb["id"], err[:50]); send(chat_id, "⚠️ " + err); return
-        answer_cb(cb["id"], "账单已发送")
-        inv = {"chat_id": chat_id, "title": f"Vesper {pl.get('name')}", "description": f"{pl.get('name')} · {pl.get('days')} 天 · 每日会员额度 {fmt_tokens(pl.get('daily_tokens', 0))} token",
-               "payload": f"suborder:{order['id']}:{order['nonce']}", "currency": "XTR", "prices": [{"label": pl.get("name", "会员卡"), "amount": int(pl.get("stars", int(pl['price']*5)))}]}
-        try:
-            r = call("sendInvoice", inv)
-            if not r.get("ok"):
-                send(chat_id, "创建账单失败，请稍后重试。")
-        except Exception as e:  # noqa: BLE001
-            send(chat_id, "创建账单失败：" + str(e)[:80])
+        answer_cb(cb["id"], "Stars 支付已下线")
+        send(chat_id, "⭐ Telegram Stars 支付已下线（手续费太坑）。请用 💎 OKPay 购买会员卡：/buy")
     elif data.startswith("subokpay:"):
         pid = data.split(":", 1)[1]
         maybe = (CFG.get("subscriptions") or {}).get(pid)
@@ -2315,9 +2300,8 @@ def handle_callback(cb):
                 return
         edit_text(chat_id, mid, okpay_text(order["amount_cny"], order["ref"]) + "\n（付款后管理员确认即开通会员）", kb)
     elif data == "pay:stars":
-        answer_cb(cb["id"])
-        tiers = "\n".join(f"· {t['price']} 元 → {fmt_tokens(t['tokens'])} token（⭐{stars_price(t)} Stars）" for t in CFG["tiers"])
-        edit_text(chat_id, mid, "⭐ Telegram Stars 充值\n\n" + tiers + "\n\n点档位发送账单，支付成功自动到账。", kb_tiers("buystars"))
+        answer_cb(cb["id"], "Stars 支付已下线")
+        edit_text(chat_id, mid, "⭐ Telegram Stars 支付已下线（手续费太坑）。\n请用 💎 OKPay 或 🧾 卡密充值。", {"inline_keyboard": [[{"text": "⬅️ 返回充值方式", "callback_data": "recharge"}]]})
     elif data == "pay:okpay":
         answer_cb(cb["id"])
         op = pay_cfg().get("okpay") or {}
@@ -2325,7 +2309,7 @@ def handle_callback(cb):
     elif data == "pay:usdt":
         answer_cb(cb["id"])
         if not usdt_available():
-            edit_text(chat_id, mid, "🪙 USDT 充值暂未开放。\n请使用 ⭐ Telegram Stars、💎 OKPay 或 🧾 卡密。", {"inline_keyboard": [[{"text": "⬅️ 返回充值方式", "callback_data": "recharge"}]]})
+            edit_text(chat_id, mid, "🪙 USDT 充值暂未开放。\n请使用 💎 OKPay 或 🧾 卡密。", {"inline_keyboard": [[{"text": "⬅️ 返回充值方式", "callback_data": "recharge"}]]})
             return
         edit_text(chat_id, mid, "🪙 USDT / CryptoBot 充值\n\n选择档位：", kb_tiers("usdt"))
     elif data.startswith("okpay:"):
@@ -2614,6 +2598,10 @@ def handle_callback(cb):
         ok, info = relay_status()
         send(chat_id, "📊 模型状态：" + ("✅ 上游可达\n可用模型：" + ", ".join(info[:20]) if ok else "⚠️ 上游不可达：" + str(info)))
     elif data.startswith("buystars:"):
+        answer_cb(cb["id"], "Stars 支付已下线")
+        send(chat_id, "⭐ Telegram Stars 支付已下线（手续费太坑）。请用 💎 OKPay 或 🧾 卡密充值：/buy")
+        return
+    elif data.startswith("buystars_disabled:"):
         idx = int(data.split(":")[1])
         t = CFG["tiers"][idx]
         order, err = create_order(uid, "stars", idx)
@@ -3863,6 +3851,11 @@ def handle_update(upd):
     if not msg:
         return
     if msg.get("successful_payment"):
+        uid_sp = (msg.get("from") or {}).get("id")
+        if uid_sp:
+            send(uid_sp, "⚠️ Telegram Stars 支付已下线，订单未受理。请使用 💎 OKPay 或 🧾 卡密充值。")
+        return
+    if False and msg.get("successful_payment"):
         uid = msg.get("from", {}).get("id")
         sp = msg["successful_payment"]
         payload = sp.get("invoice_payload") or ""
@@ -4131,8 +4124,8 @@ def handle_update(upd):
                 send(chat["id"], "🧰 可用技能：联网搜索 / 网页抓取 / 计算 / 时间 / 长期记忆 / 定时提醒 / 导出上次回复。内部技能库与知识库仅管理员可用。")
             return
         if cmd == "/buy":
-            tiers = "\n".join(f"· {t['price']} 元 → {fmt_tokens(t['tokens'])} token（⭐{stars_price(t)} Stars）" for t in CFG["tiers"])
-            send(chat["id"], f"💳 充值余额\n\n{tiers}\n\n点下面档位用 Telegram Stars 支付自动到账，或 /redeem 卡密。", kb_recharge())
+            tiers = "\n".join(f"· {t['price']} 元 → {fmt_tokens(t['tokens'])} token" for t in CFG["tiers"])
+            send(chat["id"], f"💳 充值余额\n\n{tiers}\n\n选择支付方式：💎 OKPay 或 🧾 卡密（/redeem）。", kb_recharge())
             return
         if cmd == "/help":
             send(chat["id"], "命令：/start 主菜单 · /balance 余额 · /buy 充值 · /redeem 卡密 · /invite 邀请 · /top 邀请榜 · /model 换模型 · /speed 速度 · /level 破甲程度 · /mode 场景 · /memory 记忆 · /remind 10m 事项 · /clear 清空对话 · /export 导出上次回复 · /draw 画图 · /edit 回复图片改图 · /video 视频 · /tts 朗读 · /skills 技能库 · /contact 联系 · /lang 语言 · /help")
