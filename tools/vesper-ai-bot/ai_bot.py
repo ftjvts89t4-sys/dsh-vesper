@@ -424,15 +424,20 @@ def send(chat_id, text, reply_markup=None, reply_to=None, allow_edit=True):
 
 
 def answer_cb(cb_id, text=None, url=None):
-    try:
-        payload = {"callback_query_id": cb_id}
-        if text:
-            payload["text"] = text
-        if url:
-            payload["url"] = url
-        call("answerCallbackQuery", payload)
-    except Exception:  # noqa: BLE001
-        pass
+    """异步应答回调：按钮转圈立刻消失，不阻塞后续菜单编辑（省一次 0.6s 往返）。"""
+    payload = {"callback_query_id": cb_id}
+    if text:
+        payload["text"] = text
+    if url:
+        payload["url"] = url
+
+    def run():
+        try:
+            call("answerCallbackQuery", payload)
+        except Exception:  # noqa: BLE001
+            pass
+
+    threading.Thread(target=run, daemon=True).start()
 
 
 def edit_text(chat_id, message_id, text, reply_markup=None):

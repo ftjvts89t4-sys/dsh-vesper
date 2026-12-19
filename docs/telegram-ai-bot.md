@@ -697,3 +697,13 @@ DeepSeek 原生 function calling 工具环（最多 2 轮工具 + 1 轮总结，
 - `successful_payment` 不再入账（防旧账单误处理）。
 - 保留：`/buy`、会员卡仅 OKPay；`/redeem` 卡密；USDT 未配置仍隐藏；历史 Stars 订单数据保留在数据库。
 - 实测：充值菜单只剩 OKPay / 卡密 / 会员卡；`pay:stars`、`buystars:0`、`substars:month` 均提示已下线；`subokpay:month` 正常。
+
+## 五十四、v49：菜单/私聊机器人提速（真凶找到了）
+- 实测私聊机器人 `vesper_bot.py` 每次 Telegram API 调用 **3.4–3.8s**（urllib 每次新建 TLS 连接），且 `gh_sync`（GitHub 同步 6.9s）在每 120s 的主循环里同步执行、阻塞消息轮询 → 所以感觉转发很慢。
+- 修复 vesper_bot：
+  - `call()` 改为 ai_bot 同款 keep-alive 连接复用（3.5s → ~0.6s）；
+  - `gh_sync` 改后台线程 + 10 分钟一次（不再阻塞 getUpdates；`/sync` 也是异步）；
+  - 私聊转发优化：文字消息一条消息直达 owner（省 copyMessage），用户回执异步发送；owner 回文字直接 send 给用户；图片/文件才 copyMessage；回执/通知全部异步；
+  - 实测：转发调用从 3 次串行变为 1 次主要发送，owner 回复只需 1 次 send。
+- 修复 ai_bot：`answer_cb` 改异步线程发送 → 按钮回调不再等 `answerCallbackQuery` 的 0.6s，菜单编辑并行进行。
+- 结论：菜单交互的物理下限约 0.6–1.2s（Telegram API 单次 0.6s），现已贴近下限。
