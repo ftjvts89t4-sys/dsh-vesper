@@ -2574,6 +2574,36 @@ def handle_admin(msg, uid, chat_id, text):
             try: send(o["uid"], f"❌ 订单 {o['ref']} 未通过确认，如已付款请联系管理员。")
             except Exception: pass
         return True
+    if cmd == "/report":
+        today = today_str()
+        with db() as c:
+            users = c.execute("SELECT COUNT(*) n, SUM(paid_user) p, SUM(CASE WHEN sub_until>? THEN 1 ELSE 0 END) sub FROM users", (time.time(),)).fetchone()
+            newu = c.execute("SELECT COUNT(*) n FROM users WHERE created_at LIKE ?", (today + "%",)).fetchone()["n"]
+            used = c.execute("SELECT COALESCE(SUM(total),0) t, COUNT(*) n, COUNT(DISTINCT uid) u FROM logs WHERE at>=?", (today,)).fetchone()
+            paid_orders = c.execute("SELECT provider, COUNT(*) n, COALESCE(SUM(amount_cny),0) cny FROM orders WHERE status='paid' AND paid_at LIKE ? GROUP BY provider", (today + "%",)).fetchall()
+            sub_orders = c.execute("SELECT COUNT(*) n, COALESCE(SUM(amount_cny),0) cny FROM orders WHERE status='paid' AND plan IS NOT NULL AND paid_at LIKE ?", (today + "%",)).fetchone()
+            pending = c.execute("SELECT COUNT(*) n FROM orders WHERE status IN ('pending','review')").fetchone()["n"]
+            viol = c.execute("SELECT COUNT(*) n FROM violations WHERE at>=?", (today,)).fetchone()["n"]
+            codes = c.execute("SELECT COUNT(*) n FROM codes WHERE used_by IS NOT NULL AND used_at LIKE ?", (today + "%",)).fetchone()["n"]
+        rev = sum(int(r["cny"] or 0) for r in paid_orders)
+        detail = " / ".join(f"{r['provider']}×{r['n']}（¥{r['cny']}）" for r in paid_orders) or "无"
+        send(chat_id, (f"📈 今日报表（{today}）\n"
+                       f"💰 收入：¥{rev}｜{detail}\n"
+                       f"🎫 会员卡：{sub_orders['n']} 单 ¥{sub_orders['cny']}｜已兑换卡密 {codes} 张\n"
+                       f"👥 用户 {users['n']}（今日新增 {newu} / 付费 {users['p'] or 0} / 会员 {users['sub'] or 0}）\n"
+                       f"💬 调用 {used['n']} 次 · 消耗 {fmt_tokens(used['t'])} token · 活跃 {used['u']} 人\n"
+                       f"⏳ 待处理订单 {pending}｜今日违规 {viol}"))
+        return True
+    if cmd == "/top":
+        with db() as c:
+            rows = c.execute("SELECT uid, invite_count, free_total FROM users WHERE invite_count>0 ORDER BY invite_count DESC LIMIT 10").fetchall()
+        lines = []
+        for i, r in enumerate(rows, 1):
+            uname = (get_user(r["uid"]) or {}).get("username") or ""
+            name = ("@" + uname) if uname else ("用户" + str(r["uid"])[-4:])
+            lines.append(f"{i}. {name} — {r['invite_count']} 人")
+        send(chat_id, "🏆 邀请排行榜\n" + ("\n".join(lines) if lines else "暂无上榜用户。"))
+        return True
     if cmd == "/audit":
         with db() as c:
             rows = c.execute("SELECT e.*, o.ref FROM order_events e LEFT JOIN orders o ON o.id=e.order_id ORDER BY e.id DESC LIMIT 15").fetchall()
@@ -3251,6 +3281,15 @@ def handle_update(upd):
         if cmd == "/lang":
             cur = (get_user(uid) or {}).get("lang") or CFG.get("default_lang", "zh")
             send(chat["id"], "🌐 选择语言 / Choose language", kb_lang(cur))
+            return
+        if cmd == "/top":
+            with db() as c:
+                rows = c.execute("SELECT uid, invite_count FROM users WHERE invite_count>0 ORDER BY invite_count DESC LIMIT 10").fetchall()
+            out = []
+            for i, r in enumerate(rows, 1):
+                uname = (get_user(r["uid"]) or {}).get("username") or ""
+                out.append(f"{i}. {('@' + uname) if uname else '用户' + str(r['uid'])[-4:]} — {r['invite_count']} 人")
+            send(chat["id"], "🏆 邀请排行榜\n" + ("\n".join(out) if out else "暂无上榜用户，快去 /invite 邀请吧。"))
             return
         if cmd == "/contact":
             send(chat["id"], contact_text(), kb_contact())
