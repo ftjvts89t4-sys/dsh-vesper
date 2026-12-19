@@ -292,6 +292,20 @@ def gh_sync_async(st, force=False):
     threading.Thread(target=run, daemon=True).start()
 
 
+_ERR_TS = {}
+
+
+def notify_owner_err(kind, err):
+    now = time.time()
+    if now - _ERR_TS.get(kind, 0) < 300:
+        return
+    _ERR_TS[kind] = now
+    try:
+        send(OWNER_ID, f"⚠️ 私聊机器人异常（{kind}）：{str(err)[:300]}")
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def user_label(msg):
     f = msg.get("from", {})
     name = " ".join(x for x in [f.get("first_name"), f.get("last_name")] if x) or "?"
@@ -434,8 +448,10 @@ def main():
                     handle(upd, st)
                 except Exception as e:  # noqa: BLE001
                     print("handle error", e, flush=True)
+                    notify_owner_err("handle", e)
         except Exception as e:  # noqa: BLE001
             print("poll error", e, flush=True)
+            notify_owner_err("poll", e)
             time.sleep(3)
 
 

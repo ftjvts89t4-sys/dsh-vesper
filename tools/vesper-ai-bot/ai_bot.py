@@ -673,6 +673,22 @@ def output_check(content):
     return None
 
 
+_ERR_NOTIFY_TS = {}
+
+
+def notify_owner_error(kind, err):
+    """异常通知管理员（同类 5 分钟内最多一条，避免刷屏）。"""
+    now = time.time()
+    if now - _ERR_NOTIFY_TS.get(kind, 0) < 300:
+        return
+    _ERR_NOTIFY_TS[kind] = now
+    for aid in (CFG.get("admin_ids") or [])[:1]:
+        try:
+            call("sendMessage", {"chat_id": aid, "text": f"⚠️ 机器人异常（{kind}）：{str(err)[:300]}"}, timeout=15)
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def _notify_admin(text):
     try:
         for aid in (CFG.get("admin_ids") or [])[:1]:
@@ -4356,8 +4372,10 @@ def main():
                     handle_update(upd)
                 except Exception as e:  # noqa: BLE001
                     print("handle error", type(e).__name__, e, flush=True)
+                    notify_owner_error("handle", f"{type(e).__name__}: {e}")
         except Exception as e:  # noqa: BLE001
             print("poll error", e, flush=True)
+            notify_owner_error("poll", f"{type(e).__name__}: {e}")
             time.sleep(3)
 
 

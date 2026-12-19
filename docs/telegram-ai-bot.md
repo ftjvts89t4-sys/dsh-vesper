@@ -734,3 +734,7 @@ DeepSeek 原生 function calling 工具环（最多 2 轮工具 + 1 轮总结，
 - 隐藏 Unicode 检查：7 个文件含零宽字符（SQLi polyglot、prompt-injection 检测技能示例、recon-pipeline 的 “SPA”），均为技术内容/示例，无隐藏指令。
 - 脚本检查：1336 个脚本中 shell/eval/网络命中全部来自 recon-ng、de4js、anthropic 安全技能脚本等自带工具（调用各自配置的 API），没有读取本机 .env/.ssh/cookie 外传的代码。
 - 完整性：所有技能库文件自安装后（Dec 18 之后）零修改；dsh-vesper / dsh-armor-off 本地插件无异常外联。
+
+## 五十八、v53：双机器人自动重启 + 异常通知管理员
+- ai_bot / vesper_bot 主循环异常（handle / poll）会私聊发给管理员（同类 5 分钟限流，避免刷屏）。
+- 启动方式改为终端里 `while true; do python3 -u …; sleep 5; done`，进程崩溃自动拉起；ai_bot 的 bot.pid 单实例锁防止双开。
