@@ -268,13 +268,13 @@ def call(method, payload=None, timeout=60):
     return _post_json(f"{API}/{method}", payload or {}, timeout=timeout)
 
 
-def call_multipart(method, fields, file_field, filename, filedata, timeout=60):
+def call_multipart(method, fields, file_field, filename, filedata, timeout=60, content_type="text/plain; charset=utf-8"):
     boundary = "----vesper" + secrets.token_hex(8)
     parts = []
     for k, v in fields.items():
         parts.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n".encode())
     parts.append((f"--{boundary}\r\nContent-Disposition: form-data; name=\"{file_field}\"; filename=\"{filename}\"\r\n"
-                  f"Content-Type: text/plain; charset=utf-8\r\n\r\n").encode() + filedata + b"\r\n")
+                  f"Content-Type: {content_type}\r\n\r\n").encode() + filedata + b"\r\n")
     parts.append(f"--{boundary}--\r\n".encode())
     body = b"".join(parts)
     req = urllib.request.Request(f"{API}/{method}", data=body,
@@ -725,14 +725,38 @@ def kb_main(uid=0):
     L = lambda k: tr(uid, k)
     return {"inline_keyboard": [
         [{"text": L("daily"), "callback_data": "daily"}, {"text": L("recharge"), "callback_data": "recharge"}],
-        [{"text": L("models"), "callback_data": "models"}, {"text": L("speed"), "callback_data": "speeds"}],
-        [{"text": L("mode"), "callback_data": "modes"}, {"text": L("slots"), "callback_data": "slots"}],
-        [{"text": L("memory"), "callback_data": "memory"}, {"text": L("export"), "callback_data": "export"}],
-        [{"text": L("skills"), "callback_data": "skills"}, {"text": L("clear"), "callback_data": "clear"}],
-        [{"text": L("status"), "callback_data": "status"}, {"text": L("lang"), "callback_data": "lang"}],
-        [{"text": L("contact"), "callback_data": "contact"}, {"text": L("mainbot"), "url": (CFG.get("contact") or {}).get("main_bot") or "https://t.me/vesper_dsh_bot"}],
-        [{"text": L("channel"), "url": (CFG.get("contact") or {}).get("channel") or CFG["channel_url"]}, {"text": L("group"), "url": CFG["group_url"]}],
+        [{"text": "⚙️ " + ("设置" if (get_user(uid) or {}).get("lang", "zh") in ("zh", "zh-hant") else "Settings"), "callback_data": "menu:settings"},
+         {"text": "🧰 " + ("工具" if (get_user(uid) or {}).get("lang", "zh") in ("zh", "zh-hant") else "Tools"), "callback_data": "menu:tools"}],
+        [{"text": L("contact"), "callback_data": "contact"}, {"text": L("lang"), "callback_data": "lang"}],
+        [{"text": L("status"), "callback_data": "status"}, {"text": L("group"), "url": CFG["group_url"]}],
     ]}
+
+
+def kb_settings(cur=None):
+    return {"inline_keyboard": [
+        [{"text": "🧠 模型", "callback_data": "models"}, {"text": "⚡ 速度", "callback_data": "speeds"}],
+        [{"text": "🎭 场景模式", "callback_data": "modes"}, {"text": "🔥 破甲程度", "callback_data": "levels"}],
+        [{"text": "🗂 多对话", "callback_data": "slots"}],
+        [{"text": "⬅️ 返回主菜单", "callback_data": "home"}],
+    ]}
+
+
+def kb_tools():
+    return {"inline_keyboard": [
+        [{"text": "🧩 长期记忆", "callback_data": "memory"}, {"text": "📄 导出上次回复", "callback_data": "export"}],
+        [{"text": "🔊 朗读上次回复", "callback_data": "tts_last"}, {"text": "🧰 技能库", "callback_data": "skills"}],
+        [{"text": "🧹 清空对话", "callback_data": "clear"}],
+        [{"text": "⬅️ 返回主菜单", "callback_data": "home"}],
+    ]}
+
+
+def kb_levels(cur):
+    rows = []
+    labels = {"soft": "soft · 温和", "standard": "standard · 标准", "strong": "strong · 强力（付费）"}
+    for k in ("soft", "standard", "strong"):
+        rows.append([{"text": ("✓ " if k == cur else "") + labels[k], "callback_data": f"level:{k}"}])
+    rows.append([{"text": "⬅️ 返回设置", "callback_data": "menu:settings"}])
+    return {"inline_keyboard": rows}
 
 
 def kb_recharge():
@@ -846,14 +870,12 @@ def panel_text(u):
     uid = u.get("uid") or 0
     c = CFG.get("contact") or {}
     return (
-        tr(uid, "title") + "\n\n"
+        tr(uid, "title") + "\n"
         + tr(uid, "mline", m=(u.get('model') or CFG['relay']['default_model']), s=speed, mo=mode,
             lv=(u.get('level') or CFG.get('default_level', 'standard')), sl=slot) + "\n"
-        + tr(uid, "balance") + f"{fmt_tokens(u['balance'])} token（{tr(uid, 'used')} {fmt_tokens(u.get('used_today', 0))} · {u.get('used_calls_today', 0)} {tr(uid, 'times')}）\n"
+        + tr(uid, "balance") + f"{fmt_tokens(u['balance'])} token（{tr(uid, 'used')} {fmt_tokens(u.get('used_today', 0))} · {u.get('used_calls_today', 0)}）\n"
         + tr(uid, "free", d=fmt_tokens(CFG['free_daily_tokens']), i=fmt_tokens(CFG['invite_reward_tokens'])) + "\n"
-        + tr(uid, "cline", bot=c.get("main_bot_name", "@vesper_dsh_bot"), ch=c.get("channel_name", "@vesper_dsh_channel")) + "\n"
-        + tr(uid, "ban") + "\n\n"
-        + tr(uid, "hint")
+        + f"🤖 {c.get('main_bot_name', '@vesper_dsh_bot')} · 📢 {c.get('channel_name', '@vesper_dsh_channel')} · /contact"
     )
 
 
@@ -1666,6 +1688,40 @@ def handle_callback(cb):
         set_history(uid, get_slot(uid), [])
         answer_cb(cb["id"], "已清空当前窗口对话")
         send(chat_id, f"🧹 对话 {'A' if get_slot(uid) == 0 else 'B'} 已清空。")
+    elif data == "menu:settings":
+        answer_cb(cb["id"])
+        edit_text(chat_id, mid, "⚙️ 设置\n模型 · 速度 · 场景模式 · 破甲程度 · 多对话", kb_settings())
+    elif data == "menu:tools":
+        answer_cb(cb["id"])
+        edit_text(chat_id, mid, "🧰 工具\n长期记忆 · 导出 / 朗读上次回复 · 技能库 · 清空对话", kb_tools())
+    elif data == "levels":
+        answer_cb(cb["id"])
+        edit_text(chat_id, mid, "🔥 破甲程度\nsoft=温和 · standard=标准（默认）· strong=强力（付费解锁）", kb_levels(get_user(uid).get("level") or "standard"))
+    elif data.startswith("level:"):
+        lv = data.split(":", 1)[1]
+        if lv == "strong" and not (get_user(uid).get("paid_user") or is_admin(uid)):
+            answer_cb(cb["id"], "🔒 strong 仅付费用户可用")
+        elif lv in ("soft", "standard", "strong"):
+            update_user(uid, level=lv)
+            answer_cb(cb["id"], "已切换：" + lv)
+            edit_text(chat_id, mid, "🔥 破甲程度\n当前：" + lv, kb_levels(lv))
+        else:
+            answer_cb(cb["id"], "未知档位")
+    elif data == "tts_last":
+        answer_cb(cb["id"])
+        reply = (get_user(uid) or {}).get("last_reply") or ""
+        if not reply:
+            send(chat_id, "🔊 还没有可朗读的回复。")
+        else:
+            cost = int((CFG.get("voice") or {}).get("tts_cost_tokens", 20000))
+            if not is_admin(uid):
+                add_balance(uid, -cost)
+            try:
+                wav = tts_bytes(reply[:1000])
+                send_audio_wav(chat_id, wav)
+            except Exception as e:  # noqa: BLE001
+                print("tts err", e, flush=True)
+                send(chat_id, "⚠️ 语音合成失败。")
     elif data == "lang":
         answer_cb(cb["id"])
         cur = (get_user(uid) or {}).get("lang") or CFG.get("default_lang", "zh")
@@ -1884,6 +1940,105 @@ def handle_media(msg, uid, chat_id):
     send(chat_id, "⚠️ 暂不支持该文件类型。支持：图片（识图）、txt/md/csv/json/代码、PDF/DOCX/PPTX（OCR）。")
 
 
+def _post_bytes(url, body, headers, timeout=120):
+    req = urllib.request.Request(url, data=body, headers=headers)
+    with _make_opener().open(req, timeout=timeout) as r:
+        return r.read()
+
+
+def _multipart_body(fields, file_field, filename, filedata, content_type="application/octet-stream"):
+    boundary = "----vesper" + secrets.token_hex(8)
+    parts = []
+    for k, v in fields.items():
+        parts.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n".encode())
+    parts.append((f"--{boundary}\r\nContent-Disposition: form-data; name=\"{file_field}\"; filename=\"{filename}\"\r\n"
+                  f"Content-Type: {content_type}\r\n\r\n").encode() + filedata + b"\r\n")
+    parts.append(f"--{boundary}--\r\n".encode())
+    return b"".join(parts), boundary
+
+
+def asr_bytes(data, filename="voice.ogg"):
+    body, boundary = _multipart_body({}, "file", filename, data, "audio/ogg")
+    url = CFG["relay"]["base_url"].rstrip("/") + "/tools/asr"
+    out = _post_bytes(url, body, {"Authorization": "Bearer " + CFG["relay"]["api_key"],
+                                  "Content-Type": f"multipart/form-data; boundary={boundary}"})
+    d = json.loads(out.decode("utf-8", "ignore"))
+    return (d.get("text") or "").strip()
+
+
+def tts_bytes(text, voice_id=None):
+    vcfg = CFG.get("voice") or {}
+    url = CFG["relay"]["base_url"].rstrip("/") + "/tools/tts"
+    payload = {"text": (text or "")[:8000], "voice_id": voice_id or vcfg.get("tts_voice", "stella"), "format": "wav"}
+    return _post_bytes(url, json.dumps(payload).encode(),
+                       {"Authorization": "Bearer " + CFG["relay"]["api_key"], "Content-Type": "application/json"})
+
+
+def send_audio_wav(chat_id, wav_bytes, caption="🔊 朗读"):
+    try:
+        call_multipart("sendDocument", {"chat_id": chat_id, "caption": caption}, "document", "vesper_tts.wav", wav_bytes,
+                       content_type="audio/wav")
+    except Exception as e:  # noqa: BLE001
+        print("tts send err", e, flush=True)
+        send(chat_id, "⚠️ 语音发送失败。")
+
+
+def draw_image(prompt):
+    icfg = CFG.get("image") or {}
+    if icfg.get("provider") == "openrouter":
+        url = "https://openrouter.ai/api/v1/chat/completions"
+        payload = {"model": icfg.get("model", "google/gemini-2.5-flash-image"),
+                   "messages": [{"role": "user", "content": prompt}], "modalities": ["image", "text"]}
+        out = _post_bytes(url, json.dumps(payload).encode(), {
+            "Authorization": "Bearer " + icfg.get("api_key", ""), "Content-Type": "application/json",
+            "HTTP-Referer": "https://t.me/vesper_dsh_channel", "X-Title": "Vesper"}, timeout=180)
+        d = json.loads(out.decode("utf-8", "ignore"))
+        m = ((d.get("choices") or [{}])[0].get("message") or {})
+        imgs = m.get("images") or []
+        if imgs:
+            u = ((imgs[0].get("image_url") or {}).get("url")) or ""
+            if u.startswith("data:"):
+                return base64.b64decode(u.split(",", 1)[1])
+        raise RuntimeError("no image returned")
+    raise RuntimeError("image provider not configured")
+
+
+def handle_voice(msg, uid, chat_id):
+    u = get_user(uid)
+    if not u:
+        send(chat_id, "请先发送 /start 初始化账号。")
+        return
+    if u.get("banned") and not is_admin(uid):
+        send(chat_id, "🚫 你的账号已被封禁。")
+        return
+    voice = msg.get("voice") or msg.get("audio") or {}
+    fid = voice.get("file_id")
+    if not fid:
+        return
+    vcfg = CFG.get("voice") or {}
+    cost = int(vcfg.get("asr_cost_tokens", 5000))
+    if (u.get("balance") or 0) <= 0 and not is_admin(uid):
+        send(chat_id, "🔋 余额不足。")
+        return
+    data, _fp = _tg_download(fid)
+    if not data:
+        send(chat_id, "⚠️ 语音下载失败。")
+        return
+    try:
+        text = asr_bytes(data, "voice.ogg")
+    except Exception as e:  # noqa: BLE001
+        print("asr err", e, flush=True)
+        send(chat_id, "⚠️ 语音识别失败（DeepSeek ASR）。")
+        return
+    if not text:
+        send(chat_id, "⚠️ 没有识别到语音内容。")
+        return
+    if not is_admin(uid):
+        add_balance(uid, -cost)
+    send(chat_id, f"🎙 语音转写：{text[:300]}")
+    handle_chat(msg, uid, chat_id, text)
+
+
 def handle_update(upd):
     if "callback_query" in upd:
         handle_callback(upd["callback_query"])
@@ -1921,6 +2076,10 @@ def handle_update(upd):
     if msg.get("photo") or msg.get("document"):
         ensure_user(uid, msg["from"].get("username") or "", msg["from"].get("first_name") or "")
         handle_media(msg, uid, chat["id"])
+        return
+    if msg.get("voice") or msg.get("audio"):
+        ensure_user(uid, msg["from"].get("username") or "", msg["from"].get("first_name") or "")
+        handle_voice(msg, uid, chat["id"])
         return
     if text.startswith("/"):
         cmd, _, rest = text.partition(" ")
@@ -2035,6 +2194,40 @@ def handle_update(upd):
                     call_multipart("sendDocument", {"chat_id": chat["id"]}, "document", fname, reply.encode("utf-8"))
                 except Exception:  # noqa: BLE001
                     send(chat["id"], reply[:3900])
+            return
+        if cmd == "/draw":
+            prompt = rest.strip()
+            if not prompt:
+                send(chat["id"], "🎨 用法：/draw 画面描述")
+                return
+            icost = int((CFG.get("image") or {}).get("cost_tokens", 150000))
+            uu = get_user(uid)
+            if not is_admin(uid) and (uu.get("balance") or 0) < icost:
+                send(chat["id"], f"🔋 余额不足（每张约 {fmt_tokens(icost)} token）。")
+                return
+            msg_id = send(chat["id"], "🎨 正在画图…")
+            try:
+                img = draw_image(prompt)
+                if not is_admin(uid):
+                    add_balance(uid, -icost)
+                call_multipart("sendPhoto", {"chat_id": chat["id"], "caption": "🎨 " + prompt[:200]}, "photo", "draw.png", img, content_type="image/png")
+            except Exception as e:  # noqa: BLE001
+                print("draw err", e, flush=True)
+                send(chat["id"], "⚠️ 画图失败：" + str(e)[:120])
+            return
+        if cmd == "/tts":
+            text2 = rest.strip() or ((get_user(uid) or {}).get("last_reply") or "")
+            if not text2:
+                send(chat["id"], "🔊 用法：/tts 文字（或先聊一句再用）")
+                return
+            if not is_admin(uid):
+                add_balance(uid, -int((CFG.get("voice") or {}).get("tts_cost_tokens", 20000)))
+            try:
+                wav = tts_bytes(text2[:1000])
+                send_audio_wav(chat["id"], wav)
+            except Exception as e:  # noqa: BLE001
+                print("tts err", e, flush=True)
+                send(chat["id"], "⚠️ 语音合成失败。")
             return
         if cmd == "/lang":
             cur = (get_user(uid) or {}).get("lang") or CFG.get("default_lang", "zh")

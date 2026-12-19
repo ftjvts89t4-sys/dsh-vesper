@@ -335,3 +335,24 @@ DeepSeek 原生 function calling 工具环（最多 2 轮工具 + 1 轮总结，
 | 模型兜底 | `relay.fallback`：主模型调用失败自动切备用模型重试（默认 deepseek-v4-pro） |
 
 实测：小语种（日语/印地语/俄语）均被拒，中文/英文正常；英文违禁词命中；10 次有效邀请 = 500000 + 75000 阶梯奖到账。
+
+## 十七、v12：补齐语音/朗读/画图 + UI 精简（不拥挤）
+### 1) 补齐的功能
+| 功能 | 实现 |
+| --- | --- |
+| 🎙 语音转文字 | 发语音 `voice`/`audio` → `getFile` 下载 → DeepSeek `POST /v1/tools/asr`（multipart file，gg/Ogg Opus）→ 转写文本直接进对话，扣 5000 token（`voice.asr_cost_tokens`） |
+| 🔊 朗读 | `/tts 文字` 或工具菜单「🔊 朗读上次回复」→ DeepSeek `POST /v1/tools/tts`（wav，voice_id=stella）→ sendDocument 发 .wav，扣 20000 token（`voice.tts_cost_tokens`） |
+| 🎨 AI 画图 | `/draw 描述` → OpenRouter 图像模型（`image.model=google/gemini-2.5-flash-image`，key 来自 `~/.dsh/.env`）→ sendPhoto，扣 150000 token/张（`image.cost_tokens`）。⚠️ OpenRouter 账户需 ≥$1 余额（当前报 402 Payment Required，代码已就绪，充值即用） |
+| 文件/OCR/识图 | 上轮已接（图片视觉、PDF/DOCX OCR、txt 直接读） |
+
+实测：TTS→WAV 113KB → ASR 回转正确返回「你好，这是语音测试。」（Round-trip 通过）。
+
+### 2) UI 精简（主菜单 8 键 4 行，不再挤）
+- 主面板键盘从 16 键 8 行压缩成 4 行 × 2：
+  `🎁 领取每日 | 💳 充值余额` / `⚙️ 设置 | 🧰 工具` / `🔗 联系方式 | 🌐 语言` / `📊 模型状态 | 👥 交流群`
+- 子菜单：
+  - ⚙️ 设置 → 模型 / 速度 / 场景模式 / 破甲程度 / 多对话
+  - 🧰 工具 → 长期记忆 / 导出上次回复 / 朗读上次回复 / 技能库 / 清空对话
+  - 🔗 联系方式 → 主机器人 / 频道 / 群 / X / GitHub
+- 面板文字压缩为 5 行（去掉整段禁止内容说明，保留 `🤖 @vesper_dsh_bot · 📢 @vesper_dsh_channel · /contact`）。
+- 新增「🔥 破甲程度」图形化选择（soft/standard/strong，strong 付费锁）。
