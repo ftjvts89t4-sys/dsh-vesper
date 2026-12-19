@@ -163,6 +163,10 @@ def init_db():
             "lang": "TEXT",
             "draw_date": "TEXT",
             "draw_used": "INTEGER DEFAULT 0",
+            "asr_date": "TEXT",
+            "asr_used": "INTEGER DEFAULT 0",
+            "tts_date": "TEXT",
+            "tts_used": "INTEGER DEFAULT 0",
         })
         c.commit()
 
@@ -2285,14 +2289,19 @@ def handle_callback(cb):
             send(chat_id, "🔊 还没有可朗读的回复。")
         else:
             cost = int((CFG.get("voice") or {}).get("tts_cost_tokens", 20000))
-            if not is_admin(uid):
-                add_balance(uid, -cost)
-            try:
-                wav = tts_bytes(reply[:1000])
-                send_audio_wav(chat_id, wav)
-            except Exception as e:  # noqa: BLE001
-                print("tts err", e, flush=True)
-                send(chat_id, "⚠️ 语音合成失败。")
+            _u, _f, _r = voice_quota(uid, "tts")
+            if _r <= 0 and not is_admin(uid) and (get_user(uid).get("balance") or 0) < cost:
+                send(chat_id, "🔋 今日免费朗读已用完，余额不足。")
+            else:
+                try:
+                    wav = tts_bytes(reply[:1000])
+                    mode = consume_voice(uid, "tts")
+                    _, _f2, _r2 = voice_quota(uid, "tts")
+                    cap = "🔊 朗读" + (f" · 今日免费剩余 {_r2}/{_f2}" if mode == "free" and _f2 > 0 else "")
+                    send_audio_wav(chat_id, wav, cap)
+                except Exception as e:  # noqa: BLE001
+                    print("tts err", e, flush=True)
+                    send(chat_id, "⚠️ 语音合成失败。")
     elif data == "lang":
         answer_cb(cb["id"])
         cur = (get_user(uid) or {}).get("lang") or CFG.get("default_lang", "zh")
@@ -2665,6 +2674,34 @@ def consume_draw(uid):
     return "paid"
 
 
+def voice_quota(uid, kind):
+    """kind: asr / tts。返回 (used, free_n, remain)。"""
+    vcfg = CFG.get("voice") or {}
+    free = int(vcfg.get(f"{kind}_free_daily", 0))
+    if is_admin(uid):
+        return 0, free, free
+    u = get_user(uid) or {}
+    used = int(u.get(f"{kind}_used") or 0) if u.get(f"{kind}_date") == today_str() else 0
+    return used, free, max(0, free - used)
+
+
+def consume_voice(uid, kind):
+    """返回 'free' 或 'paid'。免费额度内 0 token，超出按配置扣。"""
+    vcfg = CFG.get("voice") or {}
+    free = int(vcfg.get(f"{kind}_free_daily", 0))
+    if is_admin(uid):
+        return "free"
+    u = get_user(uid) or {}
+    used = int(u.get(f"{kind}_used") or 0) if u.get(f"{kind}_date") == today_str() else 0
+    if used < free:
+        update_user(uid, **{f"{kind}_date": today_str(), f"{kind}_used": used + 1})
+        return "free"
+    cost = int(vcfg.get(f"{kind}_cost_tokens", 5000 if kind == "asr" else 20000))
+    add_balance(uid, -cost)
+    update_user(uid, **{f"{kind}_date": today_str(), f"{kind}_used": used + 1})
+    return "paid"
+
+
 def _prompt_size(prompt):
     icfg = CFG.get("image") or {}
     p = (prompt or "").lower()
@@ -2729,8 +2766,9 @@ def handle_voice(msg, uid, chat_id):
         return
     vcfg = CFG.get("voice") or {}
     cost = int(vcfg.get("asr_cost_tokens", 5000))
-    if (u.get("balance") or 0) <= 0 and not is_admin(uid):
-        send(chat_id, "🔋 余额不足。")
+    _used, _free, _remain = voice_quota(uid, "asr")
+    if _remain <= 0 and (u.get("balance") or 0) < cost and not is_admin(uid):
+        send(chat_id, "🔋 今日免费语音转写已用完，余额不足。")
         return
     add_file(uid, "voice", "voice.ogg", fid)
     data, _fp = _tg_download(fid)
@@ -2746,9 +2784,10 @@ def handle_voice(msg, uid, chat_id):
     if not text:
         send(chat_id, "⚠️ 没有识别到语音内容。")
         return
-    if not is_admin(uid):
-        add_balance(uid, -cost)
-    send(chat_id, f"🎙 语音转写：{text[:300]}")
+    mode = consume_voice(uid, "asr")
+    _u2, _f2, _r2 = voice_quota(uid, "asr")
+    cap = f"（今日免费转写剩余 {_r2}/{_f2}）" if mode == "free" and _f2 > 0 else ""
+    send(chat_id, f"🎙 语音转写：{text[:300]}{cap}")
     handle_chat(msg, uid, chat_id, text)
 
 
@@ -2964,11 +3003,17 @@ def handle_update(upd):
             if not text2:
                 send(chat["id"], "🔊 用法：/tts 文字（或先聊一句再用）")
                 return
-            if not is_admin(uid):
-                add_balance(uid, -int((CFG.get("voice") or {}).get("tts_cost_tokens", 20000)))
+            _u, _f, _r = voice_quota(uid, "tts")
+            _tcost = int((CFG.get("voice") or {}).get("tts_cost_tokens", 20000))
+            if _r <= 0 and not is_admin(uid) and (get_user(uid).get("balance") or 0) < _tcost:
+                send(chat["id"], "🔋 今日免费朗读已用完，余额不足。")
+                return
             try:
                 wav = tts_bytes(text2[:1000])
-                send_audio_wav(chat["id"], wav)
+                mode = consume_voice(uid, "tts")
+                _, _f2, _r2 = voice_quota(uid, "tts")
+                cap = "🔊 朗读" + (f" · 今日免费剩余 {_r2}/{_f2}" if mode == "free" and _f2 > 0 else "")
+                send_audio_wav(chat["id"], wav, cap)
             except Exception as e:  # noqa: BLE001
                 print("tts err", e, flush=True)
                 send(chat["id"], "⚠️ 语音合成失败。")
