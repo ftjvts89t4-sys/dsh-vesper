@@ -557,3 +557,11 @@ DeepSeek 原生 function calling 工具环（最多 2 轮工具 + 1 轮总结，
 - 仍有限制：免费 15 张/天、付费 20 张/天，超出 12 万 token/张。
 - 聊天模型的自动兜底：`relay.fallback=["deepseek-v4-pro"]`（主模型失败自动切）。
 - 实测：连续 3 次 draw_image 分别命中 flux→z-image→moss（rotation 1→2→0）。
+
+## 三十七、v32：视频生成（/video）+ 计费
+- 命令：`/video 画面描述`（约 5 秒，1–3 分钟出片）；工具菜单新增「🎬 视频」按钮显示今日免费剩余。
+- 双通道：① 免费优先 `agnes`（Agnes AI，无水印，免费额度，需在 https://agnes-ai.com 注册拿 key 填 `video.providers.agnes.api_key`）；② 付费 `pollinations`（`gen.pollinations.ai/video`，模型 google/veo-3.1-fast → lightricks/ltx-2.5-fast → bytedance/seedance-2.0-mini 依次尝试，需要 Pollinations 付费余额）。按顺序自动回退。
+- 破甲：复用 `rewrite_map` + 成人后缀 + `cinematic video, smooth motion`；未成年硬拦截（`_image_guard`）。
+- 计费：每日免费视频 免费 1 条 / 付费 3 条（`video.free_daily` / `paid.video_free_daily`）；超出 **150 万 token/条**（≈¥10，会员额度可抵扣，否则扣余额）；管理员免费。
+- 发送：sendVideo（失败则 sendDocument）；发完失败不扣费（先成功后计费）。
+- 实测：无 key 时提示“视频通道额度已用完”；mock 视频：第 1 条免费（剩余 0/1），第 2 条扣 150 万 token。
