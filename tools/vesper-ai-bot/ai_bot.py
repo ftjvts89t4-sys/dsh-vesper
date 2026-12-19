@@ -125,8 +125,14 @@ def init_db():
                 id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER, kind TEXT, name TEXT,
                 file_id TEXT, prompt TEXT, at TEXT
             );
+            CREATE TABLE IF NOT EXISTS orders(
+                id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER, provider TEXT, tier INTEGER,
+                amount_cny INTEGER, tokens INTEGER, ref TEXT UNIQUE, status TEXT DEFAULT 'pending',
+                txid TEXT, nonce TEXT, created_at TEXT, paid_at TEXT, expires_at REAL, note TEXT
+            );
             """
         )
+        _ensure_cols(c, "codes", {"expires_at": "REAL", "note": "TEXT"})
         _ensure_cols(c, "users", {
             "banned": "INTEGER DEFAULT 0",
             "muted_until": "REAL DEFAULT 0",
@@ -724,6 +730,170 @@ def kb_lang(cur):
     return {"inline_keyboard": rows}
 
 
+# ================================================================ payments (Stars / OKPay / CryptoBot / code)
+REDEEM_FAILS = defaultdict(deque)
+ORDER_LOCK = threading.Lock()
+
+
+def pay_cfg():
+    return CFG.get("payments") or {}
+
+
+def new_ref():
+    return "VP-" + secrets.token_hex(4).upper()
+
+
+def create_order(uid, provider, tier_idx):
+    tiers = CFG["tiers"]
+    if tier_idx < 0 or tier_idx >= len(tiers):
+        return None, "无效档位"
+    with db() as c:
+        pend = c.execute("SELECT COUNT(*) n FROM orders WHERE uid=? AND status IN ('pending','review')", (uid,)).fetchone()["n"]
+        hour = c.execute("SELECT COUNT(*) n FROM orders WHERE uid=? AND created_at>=?", (uid, (datetime.now() - timedelta(hours=1)).isoformat())).fetchone()["n"]
+    if pend >= 3:
+        return None, "你有未完成的订单，请先完成或等待过期（30 分钟）。"
+    if hour >= 10:
+        return None, "下单太频繁，请稍后再试。"
+    t = tiers[tier_idx]
+    ref = new_ref()
+    nonce = secrets.token_hex(6)
+    with DB_LOCK, db() as c:
+        cur = c.execute("INSERT INTO orders(uid,provider,tier,amount_cny,tokens,ref,status,nonce,created_at,expires_at) VALUES(?,?,?,?,?,?,'pending',?,?,?)",
+                        (uid, provider, tier_idx, t["price"], t["tokens"], ref, nonce, datetime.now().isoformat(), time.time() + 1800))
+        c.commit()
+        oid = cur.lastrowid
+    return dict(id=oid, uid=uid, provider=provider, tier=tier_idx, amount_cny=t["price"], tokens=t["tokens"], ref=ref, nonce=nonce), None
+
+
+def get_order_by_ref(ref):
+    with db() as c:
+        r = c.execute("SELECT * FROM orders WHERE ref=?", ((ref or "").strip().upper(),)).fetchone()
+    return dict(r) if r else None
+
+
+def get_order(oid):
+    with db() as c:
+        r = c.execute("SELECT * FROM orders WHERE id=?", (oid,)).fetchone()
+    return dict(r) if r else None
+
+
+def mark_order_paid(oid, txid=None, auto_code=True):
+    """幂等：仅 pending/review -> paid 才返回 True。"""
+    now = datetime.now().isoformat()
+    with ORDER_LOCK, DB_LOCK, db() as c:
+        cur = c.execute("UPDATE orders SET status='paid', paid_at=?, txid=COALESCE(?, txid) WHERE id=? AND status IN ('pending','review')", (now, txid, oid))
+        c.commit()
+        changed = cur.rowcount > 0
+        order = dict(c.execute("SELECT * FROM orders WHERE id=?", (oid,)).fetchone())
+    if not changed:
+        return False, order
+    if order["provider"] == "stars":
+        add_balance(order["uid"], order["tokens"])
+        return True, order
+    if auto_code:
+        code = "VSP-" + secrets.token_hex(5).upper()
+        with DB_LOCK, db() as c:
+            c.execute("INSERT INTO codes(code,tokens,created_at,expires_at,note) VALUES(?,?,?,?,?)",
+                      (code, order["tokens"], now, time.time() + 30 * 86400, order["ref"]))
+            c.commit()
+        order["code"] = code
+        try:
+            send(order["uid"], f"✅ 已确认收款 ¥{order['amount_cny']}（订单 {order['ref']}）\n🎫 你的充值码：{code}\n发送给我（或 /redeem {code}）即可到账 {fmt_tokens(order['tokens'])} token。","",None) if False else send(order["uid"], f"✅ 已确认收款 ¥{order['amount_cny']}（订单 {order['ref']}）\n🎫 你的充值码：{code}\n发送 /redeem {code} 即可到账 {fmt_tokens(order['tokens'])} token。")
+        except Exception:  # noqa: BLE001
+            pass
+    return True, order
+
+
+def expire_orders():
+    try:
+        with DB_LOCK, db() as c:
+            rows = c.execute("SELECT id,uid,ref FROM orders WHERE status='pending' AND expires_at<?", (time.time(),)).fetchall()
+            for r in rows:
+                c.execute("UPDATE orders SET status='expired' WHERE id=? AND status='pending'", (r["id"],))
+            c.commit()
+    except Exception as e:  # noqa: BLE001
+        print("expire err", e, flush=True)
+
+
+def okpay_text(amount, ref):
+    op = pay_cfg().get("okpay") or {}
+    lines = [f"💎 OKPay 充值 ¥{amount}", "", f"订单号：{ref}",
+             f"1) 向 OKPay 收款账号转账 ¥{amount}", f"   收款账号：{op.get('receiver', '【未配置：在 config.json payments.okpay.receiver 填写】')}"]
+    if op.get("link"):
+        lines.append(f"   收款链接：{op['link']}")
+    lines += ["2) 转账时在备注/附言里填写订单号", "3) 转账后点下面「✅ 我已完成支付」，发送交易单号/截图",
+              "4) 管理员确认后私聊发你充值码 → /redeem 卡密到账", "", "⏳ 订单 30 分钟内有效"]
+    return "\n".join(lines)
+
+
+def usdt_text(amount, ref):
+    up = pay_cfg().get("usdt") or {}
+    cb = pay_cfg().get("cryptobot") or {}
+    if cb.get("api_token"):
+        return f"🪙 USDT 充值 ¥{amount}（CryptoBot 自动）\n订单号：{ref}\n点击「去支付」后自动到账。"
+    return ("🪙 USDT 充值 ¥" + str(amount) + "\n订单号：" + ref +
+            "\n1) 向以下地址转账 USDT（TRC20）\n   地址：" + str(up.get("address", "【未配置 payments.usdt.address】")) +
+            "\n2) 转账后点「✅ 我已完成支付」并发送交易哈希（txid）\n3) 管理员确认后发你充值码\n⏳ 30 分钟内有效")
+
+
+def cryptobot_call(method, payload):
+    cb = pay_cfg().get("cryptobot") or {}
+    token = cb.get("api_token") or ""
+    url = (cb.get("api_url") or "https://pay.crypt.bot/api/") + method
+    req = urllib.request.Request(url, data=json.dumps(payload).encode(),
+                                 headers={"Crypto-Pay-API-Token": token, "Content-Type": "application/json"})
+    with _make_opener().open(req, timeout=30) as r:
+        return json.loads(r.read().decode("utf-8", "ignore"))
+
+
+def cryptobot_create(order):
+    cb = pay_cfg().get("cryptobot") or {}
+    asset = cb.get("asset", "USDT")
+    # 按简单汇率把人民币转成 USDT 数额（config: cny_per_usdt）
+    rate = float(cb.get("cny_per_usdt", 7.2))
+    amount = round(order["amount_cny"] / rate, 2)
+    r = cryptobot_call("createInvoice", {"currency_type": "crypto", "asset": asset, "amount": str(amount),
+                                         "payload": order["ref"], "description": f"Vesper 破甲 AI {fmt_tokens(order['tokens'])} token",
+                                         "expires_in": 1800})
+    res = r.get("result") or {}
+    if not res.get("invoice_id"):
+        raise RuntimeError(str(r)[:160])
+    with DB_LOCK, db() as c:
+        c.execute("UPDATE orders SET txid=? WHERE id=?", ("cb:" + str(res["invoice_id"]), order["id"]))
+        c.commit()
+    return res
+
+
+def cryptobot_check(order):
+    cb = pay_cfg().get("cryptobot") or {}
+    inv_id = (order.get("txid") or "").replace("cb:", "")
+    if not inv_id:
+        return False
+    try:
+        r = cryptobot_call("getInvoices", {"invoice_ids": inv_id})
+        items = (r.get("result") or {}).get("items") or []
+        if items and items[0].get("status") == "paid":
+            ok, _o = mark_order_paid(order["id"], None, auto_code=False)
+            if ok:
+                add_balance(order["uid"], order["tokens"])
+                send(order["uid"], f"✅ CryptoBot 支付成功，已到账 {fmt_tokens(order['tokens'])} token！")
+            return True
+    except Exception as e:  # noqa: BLE001
+        print("cryptobot check err", e, flush=True)
+    return False
+
+
+def notify_admin_order(order, extra=""):
+    aid = (CFG.get("admin_ids") or [8926367500])[0]
+    txt = (f"💰 待确认订单 {order['ref']}\n用户 {order['uid']} · ¥{order['amount_cny']} → {fmt_tokens(order['tokens'])} token\n"
+           f"方式 {order['provider']} · txid {order.get('txid') or '—'}\n{extra}\n"
+           f"确认：/okpay {order['ref']} confirm   拒绝：/okpay {order['ref']} reject")
+    try:
+        send(aid, txt)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 # ================================================================ keyboards
 def kb_main(uid=0):
     L = lambda k: tr(uid, k)
@@ -764,11 +934,18 @@ def kb_levels(cur):
 
 
 def kb_recharge():
+    return {"inline_keyboard": [
+        [{"text": "⭐ Telegram Stars（自动到账）", "callback_data": "pay:stars"}, {"text": "💎 OKPay", "callback_data": "pay:okpay"}],
+        [{"text": "🪙 USDT / CryptoBot", "callback_data": "pay:usdt"}, {"text": "🧾 卡密兑换", "callback_data": "redeem"}],
+        [{"text": "⬅️ 返回主菜单", "callback_data": "home"}],
+    ]}
+
+
+def kb_tiers(prefix):
     rows = []
     for i, t in enumerate(CFG["tiers"]):
-        rows.append([{"text": f"⭐ {stars_price(t)} Stars · {fmt_tokens(t['tokens'])} token（{t['price']}元档）", "callback_data": f"buystars:{i}"}])
-    rows.append([{"text": "🧾 点击兑换余额（卡密）", "callback_data": "redeem"}])
-    rows.append([{"text": "⬅️ 返回主菜单", "callback_data": "home"}])
+        rows.append([{"text": f"{t['price']} 元 → {fmt_tokens(t['tokens'])} token", "callback_data": f"{prefix}:{i}"}])
+    rows.append([{"text": "⬅️ 返回充值方式", "callback_data": "recharge"}])
     return {"inline_keyboard": rows}
 
 
@@ -1613,10 +1790,76 @@ def handle_callback(cb):
         handle_daily(uid, chat_id)
     elif data == "recharge":
         answer_cb(cb["id"])
+        tiers = "\n".join(f"· {t['price']} 元 → {fmt_tokens(t['tokens'])} token" for t in CFG["tiers"])
+        edit_text(chat_id, mid, f"💳 充值余额\n\n{tiers}\n\n选择支付方式（⭐ Stars 自动到账 / 💎 OKPay / 🪙 USDT / 🧾 卡密）：", kb_recharge())
+    elif data == "pay:stars":
+        answer_cb(cb["id"])
         tiers = "\n".join(f"· {t['price']} 元 → {fmt_tokens(t['tokens'])} token（⭐{stars_price(t)} Stars）" for t in CFG["tiers"])
-        shop = CFG.get("card_shop_url", "")
-        shop_line = f"🧾 或在卡网购买卡密：{shop}\n买好后点下面「点击兑换余额」，输入卡密即可到账。" if shop and "REPLACE" not in shop else "🧾 卡密购买请联系管理员；或直接用上面的 Telegram Stars 支付。"
-        edit_text(chat_id, mid, f"💳 充值余额\n\n{tiers}\n\n⭐ 直接点下面档位用 Telegram Stars 支付，自动到账。\n{shop_line}", kb_recharge())
+        edit_text(chat_id, mid, "⭐ Telegram Stars 充值\n\n" + tiers + "\n\n点档位发送账单，支付成功自动到账。", kb_tiers("buystars"))
+    elif data == "pay:okpay":
+        answer_cb(cb["id"])
+        op = pay_cfg().get("okpay") or {}
+        edit_text(chat_id, mid, "💎 OKPay 充值\n\n" + ("收款账号：" + str(op.get("receiver", "【未配置】")) if op.get("enabled", True) else "OKPay 暂未开放") + "\n选择档位生成订单号与转账说明。", kb_tiers("okpay"))
+    elif data == "pay:usdt":
+        answer_cb(cb["id"])
+        edit_text(chat_id, mid, "🪙 USDT / CryptoBot 充值\n\n选择档位：", kb_tiers("usdt"))
+    elif data.startswith("okpay:"):
+        idx = int(data.split(":", 1)[1])
+        order, err = create_order(uid, "okpay", idx)
+        if err:
+            answer_cb(cb["id"], err[:60])
+            send(chat_id, "⚠️ " + err)
+            return
+        answer_cb(cb["id"], "订单已创建")
+        kb = {"inline_keyboard": [[{"text": "✅ 我已完成支付", "callback_data": f"okpay_paid:{order['id']}"}],
+                                  [{"text": "❌ 取消订单", "callback_data": f"pay_cancel:{order['id']}"}]]}
+        edit_text(chat_id, mid, okpay_text(order["amount_cny"], order["ref"]), kb)
+    elif data.startswith("usdt:"):
+        idx = int(data.split(":", 1)[1])
+        order, err = create_order(uid, "usdt", idx)
+        if err:
+            answer_cb(cb["id"], err[:60]); send(chat_id, "⚠️ " + err); return
+        answer_cb(cb["id"], "订单已创建")
+        cb_cfg = pay_cfg().get("cryptobot") or {}
+        kb = {"inline_keyboard": [[{"text": "✅ 我已完成支付", "callback_data": f"okpay_paid:{order['id']}"}],
+                                  [{"text": "❌ 取消订单", "callback_data": f"pay_cancel:{order['id']}"}]]}
+        if cb_cfg.get("api_token"):
+            try:
+                inv = cryptobot_create(order)
+                pay_url = inv.get("bot_invoice_url") or inv.get("pay_url") or ""
+                kb["inline_keyboard"].insert(0, [{"text": "💸 去 CryptoBot 支付", "url": pay_url}])
+                extra = f"\n\n支付链接：{pay_url}"
+            except Exception as e:  # noqa: BLE001
+                print("cryptobot create err", e, flush=True); extra = "\n（CryptoBot 创建失败，请用转账地址）"
+        else:
+            extra = ""
+        edit_text(chat_id, mid, usdt_text(order["amount_cny"], order["ref"]) + extra, kb)
+    elif data.startswith("okpay_paid:"):
+        oid = int(data.split(":", 1)[1])
+        o = get_order(oid)
+        if not o or o["uid"] != uid:
+            answer_cb(cb["id"], "订单不存在")
+        elif o["status"] not in ("pending", "review"):
+            answer_cb(cb["id"], "该订单已结束：" + o["status"])
+        else:
+            with DB_LOCK, db() as c:
+                c.execute("UPDATE orders SET status='review' WHERE id=?", (oid,)); c.commit()
+            answer_cb(cb["id"], "请发送交易单号")
+            if o["provider"] == "usdt" and (pay_cfg().get("cryptobot") or {}).get("api_token"):
+                if cryptobot_check(o):
+                    return
+            PENDING[uid] = ("txid", oid)
+            send(chat_id, f"请发送交易单号 / 交易哈希（txid）或转账凭证文字说明（订单 {o['ref']}）：")
+    elif data.startswith("pay_cancel:"):
+        oid = int(data.split(":", 1)[1])
+        o = get_order(oid)
+        if o and o["uid"] == uid and o["status"] in ("pending", "review"):
+            with DB_LOCK, db() as c:
+                c.execute("UPDATE orders SET status='cancelled' WHERE id=?", (oid,)); c.commit()
+            answer_cb(cb["id"], "已取消")
+            edit_text(chat_id, mid, f"已取消订单 {o['ref']}。", kb_recharge())
+        else:
+            answer_cb(cb["id"], "无法取消")
     elif data == "redeem":
         PENDING[uid] = "redeem"
         answer_cb(cb["id"])
@@ -1805,12 +2048,15 @@ def handle_callback(cb):
     elif data.startswith("buystars:"):
         idx = int(data.split(":")[1])
         t = CFG["tiers"][idx]
+        order, err = create_order(uid, "stars", idx)
+        if err:
+            answer_cb(cb["id"], err[:60]); send(chat_id, "⚠️ " + err); return
         answer_cb(cb["id"], "账单已发送，请点支付")
         inv = {
             "chat_id": chat_id,
             "title": f"Vesper 破甲 AI · {fmt_tokens(t['tokens'])} token",
             "description": f"{t['price']} 元档 · {fmt_tokens(t['tokens'])} token（Telegram Stars 支付，支付成功自动到账）",
-            "payload": f"tier:{idx}",
+            "payload": f"order:{order['id']}:{order['nonce']}",
             "currency": "XTR",
             "prices": [{"label": "token 包", "amount": stars_price(t)}],
         }
@@ -1871,6 +2117,34 @@ def handle_admin(msg, uid, chat_id, text):
         else:
             update_user(target, banned=0, ban_reason=None, banned_at=0, muted_until=0)
             send(chat_id, f"✅ {target} 已解封")
+        return True
+    if cmd == "/orders":
+        with db() as c:
+            rows = c.execute("SELECT * FROM orders WHERE status IN ('pending','review') ORDER BY id DESC LIMIT 20").fetchall()
+        send(chat_id, "📋 待处理订单：\n" + ("\n".join(f"· {r['ref']} | uid {r['uid']} | ¥{r['amount_cny']} | {r['provider']} | {r['status']} | txid {r['txid'] or '-'}" for r in rows) if rows else "（无）"))
+        return True
+    if cmd == "/okpay":
+        parts2 = text.split()
+        if len(parts2) < 3:
+            send(chat_id, "用法：/okpay <订单号ref> confirm|reject [txid]")
+            return True
+        o = get_order_by_ref(parts2[1])
+        if not o:
+            send(chat_id, "找不到订单 " + parts2[1]); return True
+        action = parts2[2].lower()
+        if action == "confirm":
+            tx = parts2[3] if len(parts2) > 3 else None
+            ok, oo = mark_order_paid(o["id"], tx, auto_code=True)
+            if ok:
+                send(chat_id, f"✅ 订单 {o['ref']} 已确认，用户 {o['uid']} 将收到充值码。")
+            else:
+                send(chat_id, "该订单已处理：" + str(oo.get("status")))
+        elif action == "reject":
+            with DB_LOCK, db() as c:
+                c.execute("UPDATE orders SET status='rejected' WHERE id=? AND status IN ('pending','review')", (o["id"],)); c.commit()
+            send(chat_id, f"已拒绝订单 {o['ref']}")
+            try: send(o["uid"], f"❌ 订单 {o['ref']} 未通过确认，如已付款请联系管理员。")
+            except Exception: pass
         return True
     if cmd == "/banlist":
         with db() as c:
@@ -2165,11 +2439,27 @@ def handle_update(upd):
         payload = sp.get("invoice_payload") or ""
         ensure_user(uid, msg["from"].get("username") or "", msg["from"].get("first_name") or "")
         try:
-            idx = int(payload.split(":")[1])
-            t = CFG["tiers"][idx]
-            add_balance(uid, t["tokens"])
-            update_user(uid, paid_user=1)
-            send(uid, f"✅ 支付成功（{sp.get('total_amount')} Stars），已到账 {fmt_tokens(t['tokens'])} token！")
+            if payload.startswith("order:"):
+                _, oid_s, nonce = payload.split(":", 2)
+                o = get_order(int(oid_s))
+                if not o or o["uid"] != uid or o["nonce"] != nonce or o["status"] != "pending":
+                    send(uid, "⚠️ 该支付对应的订单无效或已处理。")
+                    return
+                if int(sp.get("total_amount") or 0) != stars_price(CFG["tiers"][o["tier"]]):
+                    send(uid, "⚠️ 支付金额与订单不符，请联系管理员。")
+                    return
+                ok, _o = mark_order_paid(o["id"], sp.get("telegram_payment_charge_id"), auto_code=False)
+                if ok:
+                    update_user(uid, paid_user=1)
+                    send(uid, f"✅ 支付成功（{sp.get('total_amount')} Stars），已到账 {fmt_tokens(o['tokens'])} token！")
+                else:
+                    send(uid, "⚠️ 该订单已处理过。")
+            else:
+                idx = int(payload.split(":")[1])
+                t = CFG["tiers"][idx]
+                add_balance(uid, t["tokens"])
+                update_user(uid, paid_user=1)
+                send(uid, f"✅ 支付成功（{sp.get('total_amount')} Stars），已到账 {fmt_tokens(t['tokens'])} token！")
         except Exception:  # noqa: BLE001
             send(uid, "支付成功但解析异常，请联系客服。")
         return
@@ -2365,9 +2655,34 @@ def handle_update(upd):
         send(chat["id"], "未知命令，发送 /start 打开主菜单。")
         return
     ensure_user(uid, msg["from"].get("username") or "", msg["from"].get("first_name") or "")
+    if isinstance(PENDING.get(uid), tuple) and PENDING[uid][0] == "txid":
+        _tag, oid = PENDING.pop(uid)
+        o = get_order(oid)
+        if o and o["uid"] == uid and o["status"] in ("pending", "review"):
+            tx = text.strip()[:200]
+            if len(tx) < 4:
+                send(chat["id"], "⚠️ 单号太短，请发送完整的交易单号/哈希。")
+            else:
+                with DB_LOCK, db() as c:
+                    c.execute("UPDATE orders SET txid=?, status='review' WHERE id=?", (tx, oid)); c.commit()
+                o = get_order(oid)
+                notify_admin_order(o, "用户已提交单号")
+                send(chat["id"], f"✅ 已收到单号，订单 {o['ref']} 待管理员确认，确认后会私聊发你充值码。")
+        else:
+            send(chat["id"], "订单已结束。")
+        return
     if re.fullmatch(r"[A-Z]{2,8}-[0-9A-F]{6,20}", text.strip()):
         if handle_redeem(uid, chat["id"], text.strip()):
             return
+        # 防爆破：10 分钟内最多 5 次错误
+        qfail = REDEEM_FAILS[uid]; nowt = time.time()
+        while qfail and nowt - qfail[0] > 600: qfail.popleft()
+        if len(qfail) >= 5:
+            send(chat["id"], "⛔ 卡密尝试次数过多，请 10 分钟后再试。")
+            return
+        qfail.append(nowt)
+        send(chat["id"], "❌ 卡密无效或已被使用。")
+        return
     if PENDING.get(uid) == "redeem":
         PENDING.pop(uid, None)
         if handle_redeem(uid, chat["id"], text):
@@ -2397,6 +2712,7 @@ def main():
     while True:
         try:
             handle_reminders()
+            expire_orders()
             res = call("getUpdates", {"offset": offset, "timeout": 25}, timeout=40)
             for upd in res.get("result", []):
                 offset = upd["update_id"] + 1

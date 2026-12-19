@@ -362,3 +362,25 @@ DeepSeek 原生 function calling 工具环（最多 2 轮工具 + 1 轮总结，
 - 🧰 工具 →「📂 我的文件」：列出最近 10 条，点击条目按类型用 sendPhoto / sendVoice / sendDocument 重新发送。
 - `/draw` 出图带「🔁 重绘」内联按钮（`redraw:<id>`）：用原 prompt 再画一张（同样扣 15 万 token），新图再带重绘按钮。
 - 实测（离线）：files 列表、重发 sendPhoto、tools 子菜单 7 键均正常。
+
+## 十九、v14：支付对接（Telegram Stars / OKPay / USDT / CryptoBot）+ 防钻空子
+### 支付方式（`/buy` 或主菜单「充值余额」）
+| 方式 | 流程 | 状态 |
+| --- | --- | --- |
+| ⭐ Telegram Stars | `/buy` → 选档 → `sendInvoice(XTR)` 账单 → 支付成功自动到账（按订单校验） | 已上线 |
+| 💎 OKPay | 选档 → 生成订单 `VP-XXXXXXXX` + 收款账号/金额/备注说明 → 用户转账并点「我已完成支付」提交 txid → 管理员 `/okpay <ref> confirm` → 机器人私聊发「充值码 VSP-XXXX」→ 用户 `/redeem 卡密` 到账 | 代码就绪，需在 `config.json payments.okpay.receiver` 填你的收款账号后可用（可选 `link`） |
+| 🪙 USDT / CryptoBot | 填了 `payments.cryptobot.api_token` → 自动创建 CryptoBot 发票并轮询支付状态自动到账；未填则走 USDT TRC20 手动确认（`payments.usdt.address`） | 就绪，填 token/地址即用 |
+| 🧾 卡密 | `/redeem 卡密`、管理员 `/gencode <tokens> <张数>` | 已有 |
+
+### 防钻空子（已实现）
+- 订单绑定 uid + 唯一 `ref` + 随机 `nonce`；Stars 回调 payload=`order:<id>:<nonce>`，校验 uid/nonce/金额/状态，**幂等**只入账一次，重放直接拒绝。
+- OKPay 确认必须管理员 `/okpay <ref> confirm|reject`；用户自报 txid 只改 `review` 不给钱。
+- 确认后生成**一次性充值码**（30 天过期、随机 10 位 hex）→ 用户 `/redeem` 到账；卡密错误 10 分钟内限 5 次，超限锁 10 分钟。
+- 下单限制：每人同时最多 3 个未完成订单、1 小时最多 10 单；订单 30 分钟自动过期（主循环清）。
+- 取消订单只能取消自己的 pending/review 单；`/orders` 可看所有待处理单。
+- 支付/订单全程本地 SQLite，无第三方收集个人信息；只暴露中转收款账号，不暴露你的个人身份。
+
+### 还需要你填 3 处（`config.json → payments`）
+1. `okpay.receiver`：你的 OKPay 收款账号（或收款链接 `okpay.link`）
+2. `usdt.address`：USDT TRC20 收款地址（如不用可留）
+3. `cryptobot.api_token`（可选）：在 @CryptoBot → Crypto Pay 创建 API token 填进来，即可自动生成加密货币账单并自动到账
