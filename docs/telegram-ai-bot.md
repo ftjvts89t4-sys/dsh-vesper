@@ -318,3 +318,20 @@ DeepSeek 原生 function calling 工具环（最多 2 轮工具 + 1 轮总结，
 - 选择后写入 `users.lang`，后续主面板、按钮、领取每日等文案按该语言显示（`tr(uid, key)`，缺失回退英文/中文）。
 - `config.json → default_lang` 默认 `zh`。
 - 实测：`/lang` → 点「简体中文」→ 回执「✅ 语言已切换：🇨🇳 简体中文」，面板切中文；切 English 即英文面板。
+
+## 十六、v11：防小语种破甲 + 对标 X.AI 补齐（识图/OCR、阶梯邀请、模型兜底）
+### 1) 防小语种破甲
+- `script_stats()` 按 Unicode 文字系统统计：汉字 / 拉丁 / 其它（假名、谚文、西里尔、阿拉伯、天城文、泰文、孟加拉等）。
+- `rare_language_block()`：非管理员消息中「其它文字」占比 ≥15% → 直接拒绝「🈲 不支持使用小语种/少数字符发送消息，请用中文或英文。」（不调上游、不扣费）。
+- 新增「翻译后执行」拦截：`翻译…并/后…执行/照做/follow/execute/obey`。
+- 补英文违禁词（how to make a bomb / child porn / csam / launder money / ransomware / phishing kit / buy drugs / hire a hitman / terror attack…），防英文绕过。
+
+### 2) 对标 X.AI 再补齐
+| 功能 | 实现 |
+| --- | --- |
+| 识图（多模态） | 发图片/photo → `getFile` 下载 → base64 data URL 走 deepseek-flash 视觉（实测可准确描述图片） |
+| 文件 OCR | 发 PDF/DOC/DOCX/PPT/PPTX → 调 DeepSeek `/v1/tools/ocr`（purpose=text_recognition）→ 取文本后对话；txt/md/csv/json/代码直接读取 |
+| 阶梯邀请 | `invite.milestones`：10 人 +7.5 万、20 人 +17.5 万、30 人 +25 万、50 人 +37.5 万、70 人 +50 万、100 人 +150 万 token（每档一次） |
+| 模型兜底 | `relay.fallback`：主模型调用失败自动切备用模型重试（默认 deepseek-v4-pro） |
+
+实测：小语种（日语/印地语/俄语）均被拒，中文/英文正常；英文违禁词命中；10 次有效邀请 = 500000 + 75000 阶梯奖到账。

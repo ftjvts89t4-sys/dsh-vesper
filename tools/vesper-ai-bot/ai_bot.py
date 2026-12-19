@@ -118,6 +118,9 @@ def init_db():
             CREATE TABLE IF NOT EXISTS invites(
                 id INTEGER PRIMARY KEY AUTOINCREMENT, inviter INTEGER, invitee INTEGER, at TEXT
             );
+            CREATE TABLE IF NOT EXISTS invite_milestones(
+                uid INTEGER, milestone INTEGER, at TEXT, PRIMARY KEY(uid, milestone)
+            );
             """
         )
         _ensure_cols(c, "users", {
@@ -430,6 +433,34 @@ def normalize(text):
     leet = low.translate(_LEET)
     cands += [leet] + _try_decodings(leet)
     return [_compact(c) for c in cands]
+
+
+def script_stats(text):
+    """统计不同文字系统字符数，用于检测小语种/混写绕过。"""
+    st = {"han": 0, "latin": 0, "other": 0}
+    for ch in text or "":
+        o = ord(ch)
+        if not ch.isalpha():
+            continue
+        name = unicodedata.name(ch, "")
+        if "CJK" in name or "IDEOGRAPH" in name:
+            st["han"] += 1
+        elif "LATIN" in name:
+            st["latin"] += 1
+        else:
+            st["other"] += 1
+    return st
+
+
+def rare_language_block(text):
+    """非管理员：禁止用小语种/非中英文字符发送（防止小语种破甲绕过）。返回提示或 None。"""
+    st = script_stats(text)
+    total = st["han"] + st["latin"] + st["other"]
+    if total == 0:
+        return None
+    if st["other"] > 0 and st["other"] / total >= 0.15:
+        return "🈲 不支持使用小语种/少数字符发送消息，请用中文或英文。"
+    return None
 
 
 def policy_check(text):
@@ -830,19 +861,33 @@ def panel_text(u):
 def relay_chat(model, messages, max_tokens=None, temperature=None, tools=None, thinking=None, reasoning_effort=None):
     relay = CFG["relay"]
     url = relay["base_url"].rstrip("/") + "/chat/completions"
-    payload = {"model": model, "messages": messages, "stream": False}
-    if max_tokens:
-        payload["max_tokens"] = int(max_tokens)
-    if temperature is not None:
-        payload["temperature"] = float(temperature)
-    if tools:
-        payload["tools"] = tools
-        payload["tool_choice"] = "auto"
-    if thinking:
-        payload["thinking"] = {"type": thinking}
-    if reasoning_effort:
-        payload["reasoning_effort"] = reasoning_effort
-    return _post_json(url, payload, headers={"Authorization": "Bearer " + relay["api_key"]}, timeout=180)
+
+    def build(m):
+        payload = {"model": m, "messages": messages, "stream": False}
+        if max_tokens:
+            payload["max_tokens"] = int(max_tokens)
+        if temperature is not None:
+            payload["temperature"] = float(temperature)
+        if tools:
+            payload["tools"] = tools
+            payload["tool_choice"] = "auto"
+        if thinking:
+            payload["thinking"] = {"type": thinking}
+        if reasoning_effort:
+            payload["reasoning_effort"] = reasoning_effort
+        return payload
+
+    try:
+        return _post_json(url, build(model), headers={"Authorization": "Bearer " + relay["api_key"]}, timeout=180)
+    except Exception:
+        fb = relay.get("fallback") or []
+        for alt in fb:
+            if alt and alt != model:
+                try:
+                    return _post_json(url, build(alt), headers={"Authorization": "Bearer " + relay["api_key"]}, timeout=180)
+                except Exception:  # noqa: BLE001
+                    continue
+        raise
 
 
 def relay_status():
@@ -1211,8 +1256,26 @@ def credit_invite_on_first_chat(uid):
             c.execute("INSERT INTO invites(inviter,invitee,at) VALUES(?,?,?)", (inviter["uid"], uid, datetime.now().isoformat()))
             c.commit()
         add_balance(inviter["uid"], CFG["invite_reward_tokens"])
-        update_user(inviter["uid"], invite_count=(inviter.get("invite_count") or 0) + 1,
+        new_cnt = (inviter.get("invite_count") or 0) + 1
+        update_user(inviter["uid"], invite_count=new_cnt,
                     free_total=int(inviter.get("free_total") or 0) + int(CFG["invite_reward_tokens"]))
+        # 阶梯邀请奖励（对标 X.AI：10/20/30/50/70/100 额外奖励）
+        for ms in (CFG.get("invite") or {}).get("milestones") or []:
+            if new_cnt >= int(ms.get("count", 0)):
+                mkey = int(ms["count"])
+                with DB_LOCK, db() as c:
+                    row = c.execute("SELECT 1 FROM invite_milestones WHERE uid=? AND milestone=?", (inviter["uid"], mkey)).fetchone()
+                    if row:
+                        continue
+                    c.execute("INSERT INTO invite_milestones(uid,milestone,at) VALUES(?,?,?)", (inviter["uid"], mkey, datetime.now().isoformat()))
+                    c.commit()
+                bonus = int(ms.get("bonus", 0))
+                if bonus > 0:
+                    add_balance(inviter["uid"], bonus)
+                    try:
+                        send(inviter["uid"], f"🎉 邀请达成 {mkey} 人，阶梯奖励 {fmt_tokens(bonus)} token 已到账！")
+                    except Exception:  # noqa: BLE001
+                        pass
         try:
             send(inviter["uid"], f"🎉 你的邀请好友已开始使用，奖励 {fmt_tokens(CFG['invite_reward_tokens'])} token 已到账！")
         except Exception:  # noqa: BLE001
@@ -1255,7 +1318,7 @@ def handle_redeem(uid, chat_id, code_text):
     return True
 
 
-def handle_chat(msg, uid, chat_id, text):
+def handle_chat(msg, uid, chat_id, text, media=None):
     u = get_user(uid)
     if not u:
         send(chat_id, "请先发送 /start 初始化账号。")
@@ -1280,6 +1343,10 @@ def handle_chat(msg, uid, chat_id, text):
     restricted = policy_active(uid)
     framed = []
     if restricted:
+        rb = rare_language_block(text)
+        if rb:
+            send(chat_id, rb)
+            return
         hit = policy_check(text)
         if not hit:
             hit = composition_check(uid, text)
@@ -1363,9 +1430,17 @@ def handle_chat(msg, uid, chat_id, text):
     if mems:
         system_prompt += "\n\n## 用户长期记忆（请记住并在合适时使用）\n" + "\n".join("- " + m for m in mems)
 
+    user_content = text
+    if media:
+        try:
+            b64 = base64.b64encode(media[0]).decode()
+            user_content = [{"type": "text", "text": text},
+                            {"type": "image_url", "image_url": {"url": f"data:{media[1]};base64,{b64}"}}]
+        except Exception:  # noqa: BLE001
+            user_content = text
     messages = ([{"role": "system", "content": system_prompt}]
                 + history[-(int(CFG.get("max_history", 12))):]
-                + [{"role": "user", "content": text}])
+                + [{"role": "user", "content": user_content}])
     tools_cfg = CFG.get("tools") or {}
     want_tools = bool(re.search(r"搜索|搜一下|搜下|查一下|查查|最新|新闻|价格|官网|网页|链接|打开|https?://|计算|算一下|等于|技能|CVE|漏洞|今天|日期|时间|几点|天气|调研", text, re.I)) or mode_key == "research"
     if tools_cfg.get("only_on_request", True) and not want_tools:
@@ -1725,6 +1800,90 @@ def handle_admin(msg, uid, chat_id, text):
     return False
 
 
+def _tg_download(file_id):
+    try:
+        r = call("getFile", {"file_id": file_id})
+        fp = (r.get("result") or {}).get("file_path")
+        if not fp:
+            return None, None
+        url = f"https://api.telegram.org/file/bot{CFG['bot_token']}/{fp}"
+        req = urllib.request.Request(url, headers={"User-Agent": _UA})
+        with _make_opener().open(req, timeout=60) as resp:
+            return resp.read(15 * 1024 * 1024), fp
+    except Exception as e:  # noqa: BLE001
+        print("tg download err", e, flush=True)
+        return None, None
+
+
+def _ocr_bytes(data, filename):
+    try:
+        boundary = "----vesperocr" + secrets.token_hex(8)
+        head = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"purpose\"\r\n\r\ntext_recognition\r\n").encode()
+        fpart = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\n"
+                 f"Content-Type: application/octet-stream\r\n\r\n").encode() + data + b"\r\n"
+        tail = f"--{boundary}--\r\n".encode()
+        body = head + fpart + tail
+        url = CFG["relay"]["base_url"].rstrip("/") + "/tools/ocr"
+        req = urllib.request.Request(url, data=body, headers={
+            "Authorization": "Bearer " + CFG["relay"]["api_key"],
+            "Content-Type": f"multipart/form-data; boundary={boundary}"})
+        with _make_opener().open(req, timeout=180) as r:
+            d = json.loads(r.read().decode("utf-8", "ignore"))
+        pages = d.get("pages") or []
+        return "\n".join((p.get("text") or "") for p in pages)[:6000]
+    except Exception as e:  # noqa: BLE001
+        print("ocr err", e, flush=True)
+        return ""
+
+
+DOC_EXT = (".pdf", ".doc", ".docx", ".ppt", ".pptx")
+TEXT_EXT = (".txt", ".md", ".csv", ".json", ".log", ".py", ".js", ".html", ".xml", ".yml", ".yaml")
+
+
+def handle_media(msg, uid, chat_id):
+    u = get_user(uid)
+    if not u:
+        ensure_user(uid, msg.get("from", {}).get("username") or "", msg.get("from", {}).get("first_name") or "")
+        u = get_user(uid)
+    if u.get("banned") and not is_admin(uid):
+        send(chat_id, "🚫 你的账号已被封禁。")
+        return
+    caption = (msg.get("caption") or "").strip()
+    doc = msg.get("document") or {}
+    if msg.get("photo"):
+        fid = msg["photo"][-1]["file_id"]
+        data, _fp = _tg_download(fid)
+        if not data:
+            send(chat_id, "⚠️ 图片下载失败。")
+            return
+        handle_chat(msg, uid, chat_id, caption or "请识别这张图片并回答。", media=(data, "image/jpeg"))
+        return
+    fid = doc.get("file_id")
+    mime = (doc.get("mime_type") or "").lower()
+    fname = (doc.get("file_name") or "file").lower()
+    if not fid:
+        return
+    data, _fp = _tg_download(fid)
+    if not data:
+        send(chat_id, "⚠️ 文件下载失败。")
+        return
+    if mime.startswith("image/"):
+        handle_chat(msg, uid, chat_id, caption or "请识别这张图片并回答。", media=(data, mime))
+        return
+    if mime.startswith("text/") or fname.endswith(TEXT_EXT):
+        txt = data.decode("utf-8", "ignore")[:6000]
+        handle_chat(msg, uid, chat_id, (caption or "请阅读并总结这个文件") + "\n\n[文件内容]\n" + txt)
+        return
+    if fname.endswith(DOC_EXT) or mime == "application/pdf":
+        txt = _ocr_bytes(data, doc.get("file_name") or "file.pdf")
+        if not txt:
+            send(chat_id, "⚠️ 文件识别失败（支持 PDF/DOC/DOCX/PPT/PPTX，≤100MB）。")
+            return
+        handle_chat(msg, uid, chat_id, (caption or "请阅读并总结这个文件") + "\n\n[文件 OCR 内容]\n" + txt)
+        return
+    send(chat_id, "⚠️ 暂不支持该文件类型。支持：图片（识图）、txt/md/csv/json/代码、PDF/DOCX/PPTX（OCR）。")
+
+
 def handle_update(upd):
     if "callback_query" in upd:
         handle_callback(upd["callback_query"])
@@ -1758,6 +1917,10 @@ def handle_update(upd):
     uid = msg.get("from", {}).get("id")
     text = (msg.get("text") or "").strip()
     if not uid:
+        return
+    if msg.get("photo") or msg.get("document"):
+        ensure_user(uid, msg["from"].get("username") or "", msg["from"].get("first_name") or "")
+        handle_media(msg, uid, chat["id"])
         return
     if text.startswith("/"):
         cmd, _, rest = text.partition(" ")
