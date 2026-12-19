@@ -1343,7 +1343,42 @@ def panel_text(u):
 
 
 # ================================================================ relay
+def _agnes_chat(model, messages, max_tokens=None, temperature=None):
+    """Agnes 文本模型（OpenAI 兼容 /chat/completions），走多 key 池。"""
+    payload = {"model": model, "messages": messages, "stream": False}
+    if max_tokens:
+        payload["max_tokens"] = int(max_tokens)
+    if temperature is not None:
+        payload["temperature"] = float(temperature)
+    d = _agnes_call("/chat/completions", payload, timeout=150)
+    ch = (d.get("choices") or [{}])[0]
+    msg = ch.get("message") or {}
+    usage = d.get("usage") or {}
+    pt = int(usage.get("prompt_tokens") or 0)
+    ct = int(usage.get("completion_tokens") or 0)
+    if not (pt or ct):
+        pt = max(1, sum(len(str(m.get("content") or "")) for m in messages) // 3)
+        ct = max(1, len(str(msg.get("content") or "")) // 3)
+        usage = {"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct}
+    elif "total_tokens" not in usage:
+        usage["total_tokens"] = pt + ct
+    return {"choices": [{"message": {"role": "assistant", "content": str(msg.get("content") or "")}}], "usage": usage, "model": d.get("model") or model}
+
+
 def relay_chat(model, messages, max_tokens=None, temperature=None, tools=None, thinking=None, reasoning_effort=None):
+    if model.startswith("agnes-"):
+        try:
+            return _agnes_chat(model, messages, max_tokens, temperature)
+        except Exception as e:  # noqa: BLE001
+            print("agnes chat err", str(e)[:120], flush=True)
+            fb = (CFG["relay"].get("fallback") or [])
+            for alt in fb:
+                if alt and alt != model and not alt.startswith("agnes-"):
+                    try:
+                        return relay_chat(alt, messages, max_tokens, temperature, tools, thinking, reasoning_effort)
+                    except Exception:  # noqa: BLE001
+                        continue
+            raise
     relay = CFG["relay"]
     url = relay["base_url"].rstrip("/") + "/chat/completions"
 
@@ -1933,7 +1968,7 @@ def handle_chat(msg, uid, chat_id, text, media=None):
 
     model_key = u.get("model") or CFG["relay"]["default_model"]
     fcfg = CFG.get("free") or {}
-    if fcfg.get("flash_only", True) and not is_paid_user(u) and not is_admin(uid):
+    if fcfg.get("flash_only", True) and not is_paid_user(u) and not is_admin(uid) and not str(model_key).startswith("agnes-"):
         model_key = CFG["relay"]["default_model"]
     model = CFG["relay"]["models"].get(model_key, model_key)
     mult = float((CFG["relay"].get("model_mult") or {}).get(model, 1))
@@ -2260,7 +2295,7 @@ def handle_callback(cb):
             if o["provider"] == "usdt" and (pay_cfg().get("cryptobot") or {}).get("api_token"):
                 if cryptobot_check(o):
                     return
-            if o["provider"] == "okpay" and o.get("pay_url"):
+            if o["provider"] == "okpay":
                 paid, err = okpay_check(o)
                 if paid:
                     ok, oo = mark_order_paid(o["id"], auto_code=True)
@@ -2293,7 +2328,7 @@ def handle_callback(cb):
     elif data.startswith("model:"):
         name = data.split(":", 1)[1]
         if name in CFG["relay"]["models"]:
-            if (CFG.get("free") or {}).get("flash_only", True) and not is_paid_user(u) and not is_admin(uid) and name != CFG["relay"]["default_model"]:
+            if (CFG.get("free") or {}).get("flash_only", True) and not is_paid_user(u) and not is_admin(uid) and name != CFG["relay"]["default_model"] and not name.startswith("agnes-"):
                 answer_cb(cb["id"], "免费用户仅可用默认模型，充值后解锁")
                 return
             update_user(uid, model=name)

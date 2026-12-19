@@ -599,3 +599,13 @@ DeepSeek 原生 function calling 工具环（最多 2 轮工具 + 1 轮总结，
 ### 5) 测试
 - 真实调用：Agnes 生图 ✅、Agnes P图 ✅、上传/删除媒体 ✅；轮换模版测试 ✅。
 - 离线回归：/start、/draw、/edit 回复、/edit 配文、/video、每日领取、4 档会员卡、工具菜单按钮（含一键P图）、edit_tip/video_tip/draw_tip、Stars 账单、付费等级权限、模型列表、/help 全过。
+
+## 四十、v35：第二个 Agnes key + Agnes 文本模型接入（全部走 key 池）
+- `video.providers.agnes.api_keys` 现有 **2 个 key**，文本/生图/P图/视频全部复用同一池：`_agnes_call()` 轮询 + 失败自动换 key。
+- 新增聊天模型（OpenAI 兼容 `/chat/completions`，`_agnes_chat()`）：
+  - `agnes-3.0-flash`（×0.8）、`agnes-2.5-flash`（×0.8），实测可用、免费额度；
+  - 不可用（需付费）：agnes-2.5-pro / agnes-3.0-pro / agnes-2.5-pro-alpha（403 余额 0）、agnes-sys1-1.0（走别的端点）。
+- `/model` 菜单自动加入这两个；**免费用户也能选**（`free` 已限制对 agnes-* 放开），付费用户照常全模型。
+- 失败自动回退：Agnes 聊天失败时 `relay.fallback` → deepseek-v4-pro。
+- 修 bug：`handle_chat` 里 flash_only 强制默认模型导致免费用户选 agnes 被改回 deepseek，已修（实测选 agnes-3.0-flash 调用 800 token/1000 计费）；OKPay 已支付回调改为不看 pay_url 直接查单，更稳。
+- 回归测试 36 项：35 通过，唯一失败项为测试桩未写入 pay_url（改代码后已稳），其余全过。
