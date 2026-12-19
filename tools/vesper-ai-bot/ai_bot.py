@@ -587,6 +587,11 @@ def sanitize_output(content, uid):
 def rate_ok(uid):
     rl = CFG.get("rate_limit") or {}
     limit = int(rl.get("per_minute", 15))
+    try:
+        if (get_user(uid) or {}).get("paid_user"):
+            limit = int((CFG.get("paid") or {}).get("rate_per_minute", 40))
+    except Exception:  # noqa: BLE001
+        pass
     now = time.time()
     q = RATE[uid]
     while q and now - q[0] > 60:
@@ -1251,7 +1256,7 @@ def panel_text(u):
     uid = u.get("uid") or 0
     c = CFG.get("contact") or {}
     return (
-        tr(uid, "title") + "\n"
+        tr(uid, "title") + ("  💎 已付费 · 不限量" if u.get("paid_user") else "") + "\n"
         + tr(uid, "mline", m=(u.get('model') or CFG['relay']['default_model']), s=speed, mo=mode,
             lv=(u.get('level') or CFG.get('default_level', 'standard')), sl=slot) + "\n"
         + tr(uid, "balance") + f"{fmt_tokens(u['balance'])} token（{tr(uid, 'used')} {fmt_tokens(u.get('used_today', 0))} · {u.get('used_calls_today', 0)}）\n"
@@ -1885,8 +1890,9 @@ def handle_chat(msg, uid, chat_id, text, media=None):
                             {"type": "image_url", "image_url": {"url": f"data:{media[1]};base64,{b64}"}}]
         except Exception:  # noqa: BLE001
             user_content = text
+    hist_lim = int((CFG.get("paid") or {}).get("max_history", 14)) if (u.get("paid_user") and not is_admin(uid)) else int(CFG.get("max_history", 12))
     messages = ([{"role": "system", "content": system_prompt}]
-                + history[-(int(CFG.get("max_history", 12))):]
+                + history[-hist_lim:]
                 + [{"role": "user", "content": user_content}])
     tools_cfg = CFG.get("tools") or {}
     want_tools = bool(re.search(r"搜索|搜一下|搜下|查一下|查查|最新|新闻|价格|官网|网页|链接|打开|https?://|计算|算一下|等于|技能|CVE|漏洞|今天|日期|时间|几点|天气|调研", text, re.I)) or mode_key == "research"
@@ -2001,7 +2007,7 @@ def handle_chat(msg, uid, chat_id, text, media=None):
         c.commit()
     history.append({"role": "user", "content": text})
     history.append({"role": "assistant", "content": content})
-    set_history(uid, slot, history[-(int(CFG.get("max_history", 12))):])
+    set_history(uid, slot, history[-hist_lim:])
     update_user(uid, last_reply=content[:8000])
     if uid != 0:
         credit_invite_on_first_chat(uid)
@@ -2646,9 +2652,11 @@ def files_kb(uid):
 
 
 def draw_quota(uid):
-    """返回 (今日已用, 每日免费次数, 剩余)。管理员不占额度。"""
+    """返回 (今日已用, 每日免费次数, 剩余)。管理员不占额度；付费用户免费次数更多。"""
     fcfg = CFG.get("image") or {}
     free = int(fcfg.get("free_daily", 5))
+    if (get_user(uid) or {}).get("paid_user"):
+        free = int((CFG.get("paid") or {}).get("image_free_daily", 12))
     if is_admin(uid):
         return 0, free, free
     u = get_user(uid) or {}
@@ -2660,6 +2668,8 @@ def consume_draw(uid):
     """消耗一次生图：免费额度内 0 token，超出按成本扣。返回 'free' | 'paid'。"""
     fcfg = CFG.get("image") or {}
     free = int(fcfg.get("free_daily", 5))
+    if (get_user(uid) or {}).get("paid_user"):
+        free = int((CFG.get("paid") or {}).get("image_free_daily", 12))
     if is_admin(uid):
         return "free"
     u = get_user(uid) or {}
@@ -2673,10 +2683,18 @@ def consume_draw(uid):
     return "paid"
 
 
+def _voice_free_n(uid, kind):
+    vcfg = CFG.get("voice") or {}
+    n = int(vcfg.get(f"{kind}_free_daily", 0))
+    if (get_user(uid) or {}).get("paid_user"):
+        pcfg = CFG.get("paid") or {}
+        n = max(n, int(pcfg.get(f"{kind}_free_daily", n)))
+    return n
+
+
 def voice_quota(uid, kind):
     """kind: asr / tts。返回 (used, free_n, remain)。"""
-    vcfg = CFG.get("voice") or {}
-    free = int(vcfg.get(f"{kind}_free_daily", 0))
+    free = _voice_free_n(uid, kind)
     if is_admin(uid):
         return 0, free, free
     u = get_user(uid) or {}
@@ -2687,7 +2705,7 @@ def voice_quota(uid, kind):
 def consume_voice(uid, kind):
     """返回 'free' 或 'paid'。免费额度内 0 token，超出按配置扣。"""
     vcfg = CFG.get("voice") or {}
-    free = int(vcfg.get(f"{kind}_free_daily", 0))
+    free = _voice_free_n(uid, kind)
     if is_admin(uid):
         return "free"
     u = get_user(uid) or {}
