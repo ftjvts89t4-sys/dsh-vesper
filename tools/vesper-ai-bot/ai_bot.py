@@ -127,6 +127,12 @@ def init_db():
                 id INTEGER PRIMARY KEY AUTOINCREMENT, inviter INTEGER, invitee INTEGER, tokens INTEGER,
                 status TEXT, due_ts REAL, created_at TEXT, note TEXT
             );
+            CREATE TABLE IF NOT EXISTS order_events(
+                id INTEGER PRIMARY KEY AUTOINCREMENT, order_id INTEGER, event TEXT, detail TEXT, at TEXT
+            );
+            CREATE TABLE IF NOT EXISTS payment_charges(
+                charge_id TEXT PRIMARY KEY, order_id INTEGER, at TEXT
+            );
             CREATE TABLE IF NOT EXISTS files(
                 id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER, kind TEXT, name TEXT,
                 file_id TEXT, prompt TEXT, at TEXT
@@ -750,6 +756,26 @@ def new_ref():
     return "VP-" + secrets.token_hex(4).upper()
 
 
+def log_order_event(oid, event, detail=""):
+    try:
+        with DB_LOCK, db() as c:
+            c.execute("INSERT INTO order_events(order_id,event,detail,at) VALUES(?,?,?,?)", (oid, event, str(detail)[:200], datetime.now().isoformat()))
+            c.commit()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def txid_used(txid, exclude_order=None):
+    if not txid:
+        return False
+    with db() as c:
+        q = "SELECT 1 FROM orders WHERE txid=? AND status='paid'"
+        args = [txid]
+        if exclude_order:
+            q += " AND id<>?"; args.append(exclude_order)
+        return bool(c.execute(q, args).fetchone())
+
+
 def create_order(uid, provider, tier_idx):
     tiers = CFG["tiers"]
     if tier_idx < 0 or tier_idx >= len(tiers):
@@ -762,6 +788,9 @@ def create_order(uid, provider, tier_idx):
     if hour >= 10:
         return None, "下单太频繁，请稍后再试。"
     t = tiers[tier_idx]
+    sec = pay_cfg().get("security") or {}
+    if int(t["price"]) <= 0 or int(t["price"]) > int(sec.get("max_order_amount_cny", 5000)):
+        return None, "该档位暂不可用，请联系管理员。"
     ref = new_ref()
     nonce = secrets.token_hex(6)
     with DB_LOCK, db() as c:
@@ -769,6 +798,7 @@ def create_order(uid, provider, tier_idx):
                         (uid, provider, tier_idx, t["price"], t["tokens"], ref, nonce, datetime.now().isoformat(), time.time() + 1800))
         c.commit()
         oid = cur.lastrowid
+    log_order_event(oid, "created", f"{provider} tier={tier_idx} cny={t['price']}")
     return dict(id=oid, uid=uid, provider=provider, tier=tier_idx, amount_cny=t["price"], tokens=t["tokens"], ref=ref, nonce=nonce), None
 
 
@@ -785,15 +815,27 @@ def get_order(oid):
 
 
 def mark_order_paid(oid, txid=None, auto_code=True):
-    """幂等：仅 pending/review -> paid 才返回 True。"""
+    """幂等：仅 pending/review -> paid 才返回 True；重复 txid / charge_id 直接拒绝。"""
     now = datetime.now().isoformat()
     with ORDER_LOCK, DB_LOCK, db() as c:
-        cur = c.execute("UPDATE orders SET status='paid', paid_at=?, txid=COALESCE(?, txid) WHERE id=? AND status IN ('pending','review')", (now, txid, oid))
+        cur_order = dict(c.execute("SELECT * FROM orders WHERE id=?", (oid,)).fetchone() or {})
+        if not cur_order:
+            return False, {}
+        eff_txid = txid or cur_order.get("txid")
+        if eff_txid and cur_order.get("status") in ("pending", "review"):
+            dup = c.execute("SELECT 1 FROM orders WHERE txid=? AND status='paid' AND id<>?", (eff_txid, oid)).fetchone()
+            if dup:
+                c.execute("UPDATE orders SET status='flagged' WHERE id=? AND status IN ('pending','review')", (oid,))
+                c.execute("INSERT INTO order_events(order_id,event,detail,at) VALUES(?,?,?,?)", (oid, "flagged", "duplicate txid " + str(eff_txid)[:80], now))
+                c.commit()
+                return False, cur_order
+        cur = c.execute("UPDATE orders SET status='paid', paid_at=?, txid=COALESCE(txid, ?) WHERE id=? AND status IN ('pending','review')", (now, txid, oid))
         c.commit()
         changed = cur.rowcount > 0
         order = dict(c.execute("SELECT * FROM orders WHERE id=?", (oid,)).fetchone())
     if not changed:
         return False, order
+    log_order_event(oid, "paid", f"amount_cny={order.get('amount_cny')} ok")
     if order["provider"] == "stars":
         add_balance(order["uid"], order["tokens"])
         return True, order
@@ -1004,12 +1046,27 @@ def okpay_create(order):
 def okpay_check(order):
     r = ok_post("/checkDeposit", {"unique_id": order["ref"]})
     if not r.get("ok"):
+        log_order_event(order["id"], "check_fail", str(r.get("error"))[:120])
         return False, r.get("error")
+    d = r.get("data") or {}
     try:
-        st = int((r.get("data") or {}).get("status") or 0)
+        st = int(d.get("status") or 0)
     except Exception:  # noqa: BLE001
         st = 0
-    return st == 1, None
+    if st == 1:
+        # 金额核对（网关返回了 amount/real_amount 时）
+        exp = order.get("pay_amount")
+        got = d.get("amount") or d.get("real_amount") or d.get("money")
+        if exp and got not in (None, ""):
+            try:
+                if abs(float(got) - float(exp)) > 0.02:
+                    log_order_event(order["id"], "amount_mismatch", f"expected={exp} got={got}")
+                    notify_admin_order(order, f"⚠️ 金额不符 expected={exp} got={got}")
+                    return False, "amount_mismatch"
+            except Exception:  # noqa: BLE001
+                pass
+        return True, None
+    return False, None
 
 
 def poll_okpay_orders(max_check=2):
@@ -1923,7 +1980,9 @@ def handle_chat(msg, uid, chat_id, text, media=None):
 
     if total <= 0:
         total = max(1, (len(text) + len(content)) // 2)
-    cost = max(1, int(total * mult))
+    lmult = float((CFG.get("level_mult") or {}).get(lv, 1.0))
+    smult = float(speed.get("mult", 1.0))
+    cost = max(1, int(total * mult * lmult * smult))
     with DB_LOCK, db() as c:
         c.execute("UPDATE users SET balance=balance-? WHERE uid=?", (cost, uid))
         c.execute(
@@ -2347,6 +2406,11 @@ def handle_admin(msg, uid, chat_id, text):
             try: send(o["uid"], f"❌ 订单 {o['ref']} 未通过确认，如已付款请联系管理员。")
             except Exception: pass
         return True
+    if cmd == "/audit":
+        with db() as c:
+            rows = c.execute("SELECT e.*, o.ref FROM order_events e LEFT JOIN orders o ON o.id=e.order_id ORDER BY e.id DESC LIMIT 15").fetchall()
+        send(chat_id, "🧾 支付审计日志：\n" + ("\n".join(f"· {r['at'][11:19]} {r['ref'] or r['order_id']} {r['event']} {r['detail'] or ''}"[:90] for r in rows) if rows else "（无）"))
+        return True
     if cmd == "/banlist":
         with db() as c:
             rows = c.execute("SELECT uid, ban_reason, banned_at FROM users WHERE banned=1 ORDER BY banned_at DESC LIMIT 30").fetchall()
@@ -2667,7 +2731,14 @@ def handle_update(upd):
                 if int(sp.get("total_amount") or 0) != stars_price(CFG["tiers"][o["tier"]]):
                     send(uid, "⚠️ 支付金额与订单不符，请联系管理员。")
                     return
-                ok, _o = mark_order_paid(o["id"], sp.get("telegram_payment_charge_id"), auto_code=False)
+                charge_id = sp.get("telegram_payment_charge_id") or ""
+                if charge_id:
+                    with DB_LOCK, db() as c:
+                        if c.execute("SELECT 1 FROM payment_charges WHERE charge_id=?", (charge_id,)).fetchone():
+                            c.commit(); send(uid, "⚠️ 该支付凭证已使用过。"); return
+                        c.execute("INSERT INTO payment_charges(charge_id,order_id,at) VALUES(?,?,?)", (charge_id, o["id"], datetime.now().isoformat()))
+                        c.commit()
+                ok, _o = mark_order_paid(o["id"], None, auto_code=False)
                 if ok:
                     update_user(uid, paid_user=1)
                     send(uid, f"✅ 支付成功（{sp.get('total_amount')} Stars），已到账 {fmt_tokens(o['tokens'])} token！")

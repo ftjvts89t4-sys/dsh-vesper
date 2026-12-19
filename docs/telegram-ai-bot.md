@@ -432,3 +432,25 @@ DeepSeek 原生 function calling 工具环（最多 2 轮工具 + 1 轮总结，
 - 成本：对用户仍按 150,000 token/张 扣费（约 1 元），后端零成本 → 全部是毛利；回复与界面不显示生图渠道/来源，只显示生成结果。
 - 新增单实例锁：`bot.pid`，新实例启动后会写 pid，旧实例下一轮检测到 pid 变化自动退出（解决历史残留进程抢消息导致的行为不一致）。
 - 配置：`config.json → image`：`pollinations_url`、`width`、`height`、`cost_tokens`、`model`(openrouter fallback)。
+
+## 二十三、v18：充值多层防护 + 破甲/思考倍率 + 频道真人感置顶
+### 1) 充值多层防护
+- 订单事件审计表 `order_events`（created / paid / flagged / amount_mismatch / check_fail），管理员 `/audit` 看最近 15 条。
+- 重复凭证拦截：txid 全局唯一（其他已支付订单用过 → 本单标 `flagged` 不入账）；Stars 的 `telegram_payment_charge_id` 记入 `payment_charges` 唯一表，重放直接拒。
+- OKPay 查单金额核对：网关返回 amount/real_amount/money 时与订单应付 USDT 比对，差 >0.02 记 `amount_mismatch` 并通知管理员，不入账。
+- 金额上限/档位服务端校验（`payments.security.max_order_amount_cny=5000`）；下单限频（3 个未完成 / 10 单每小时）；30 分钟过期；取消仅本人 pending/review。
+- 幂等入账（`ORDER_LOCK` + 状态机 pending/review→paid 才生效）；响应与回调均 HMAC 验签。
+
+### 2) 破甲程度/思考方式 → token 消耗更大（已做）
+扣费公式：`cost = total_tokens × 模型倍率 × 破甲倍率 × 速度倍率`
+- 模型倍率：deepseek4.1flash ×1 · deepseek-v4-pro ×3
+- 破甲倍率（`level_mult`）：soft ×0.9 · standard ×1.0 · **strong ×1.5**
+- 速度倍率（`speeds.*.mult`）：极速 ×0.8 · 均衡 ×1.0 · 深度 ×1.3 · **满血 ×1.8**
+- 实测（1000 token）：flash/soft 720 · balanced/standard 1000 · full/strong 2700 · v4-pro/strong/full ×3×1.5×1.8。
+
+### 3) 频道置顶文案改成人话（言简意赅）
+删掉原来 4 条长模板，换成 4 条短帖并置顶（第一条排最上）：
+1. 「Vesper 在这。机器人 @vesper_pojia_bot ｜ 群 @vesper_dsh_chat 其余入口都收在 /contact 里了。频道只发更新，不刷屏。」
+2. 「用法很简单：/start 领额度 → 直接聊。/model 换模型 · /speed 调速度 · /level 调破甲 · /lang 换语言；发图能识图，发文件能读，发语音能转字，/draw 画图。」
+3. 「充值：/buy ⭐ Stars 秒到 ｜ 💎 OKPay 付完发码 ｜ 🪙 USDT ｜ 🧾 卡密。每日有免费额度，邀请好友也有奖励。」
+4. 「先说清楚：违法的不答，内部的东西不聊。违规会禁言，严重的直接封。正常用没人管你。」
