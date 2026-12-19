@@ -433,11 +433,23 @@ def handle(update, st):
 
 def main():
     st = load_state()
+    # 单实例 PID 文件（供插件守护检测）
+    try:
+        open(os.path.join(HERE, "vesper.pid"), "w").write(str(os.getpid()))
+    except Exception:  # noqa: BLE001
+        pass
     offset = 0
     last_gh = 0.0
-    print("vesper_bot started", time.strftime("%F %T"), flush=True)
+    print("vesper_bot started", time.strftime("%F %T"), "pid", os.getpid(), flush=True)
     while True:
         try:
+            try:
+                cur = open(os.path.join(HERE, "vesper.pid")).read().strip()
+                if cur and cur != str(os.getpid()):
+                    print("another vesper_bot instance active, exit", flush=True)
+                    break
+            except Exception:  # noqa: BLE001
+                pass
             if time.time() - last_gh > 600:
                 last_gh = time.time()
                 gh_sync_async(st)

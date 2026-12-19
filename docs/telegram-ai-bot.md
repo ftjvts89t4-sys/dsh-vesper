@@ -738,3 +738,9 @@ DeepSeek 原生 function calling 工具环（最多 2 轮工具 + 1 轮总结，
 ## 五十八、v53：双机器人自动重启 + 异常通知管理员
 - ai_bot / vesper_bot 主循环异常（handle / poll）会私聊发给管理员（同类 5 分钟限流，避免刷屏）。
 - 启动方式改为终端里 `while true; do python3 -u …; sleep 5; done`，进程崩溃自动拉起；ai_bot 的 bot.pid 单实例锁防止双开。
+
+## 五十九、v54：完全自动运行（插件守护）
+- `dsh-vesper` 插件启动时自动拉起两个 TG 机器人（@vesper_pojia_bot、@vesper_dsh_bot），并每 30 秒巡检 PID 文件（`bot.pid` / `vesper.pid`），进程不在就重新 spawn（Node child_process detached）。
+- 因此 DSH App 一启动机器人就在跑，不依赖聊天会话；App 被杀则随之停止，重新打开 App 即恢复。
+- 两个机器人均新增/保留单实例 pid 锁，防重复启动；异常仍会 Telegram 私聊通知；崩溃后 5 秒自动重启。
+- 当前进程：ai_bot pid 20014、vesper_bot pid 20015（后台任务，待插件随 DSH 重启接管）。
