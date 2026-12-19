@@ -356,3 +356,9 @@ DeepSeek 原生 function calling 工具环（最多 2 轮工具 + 1 轮总结，
   - 🔗 联系方式 → 主机器人 / 频道 / 群 / X / GitHub
 - 面板文字压缩为 5 行（去掉整段禁止内容说明，保留 `🤖 @vesper_dsh_bot · 📢 @vesper_dsh_channel · /contact`）。
 - 新增「🔥 破甲程度」图形化选择（soft/standard/strong，strong 付费锁）。
+
+## 十八、v13：我的文件（历史）+ 一键重绘
+- `files` 表：发送的图片/文档/语音、`/draw` 生成的图、`/tts` 音频都自动入库（kind/name/file_id/prompt/时间）。
+- 🧰 工具 →「📂 我的文件」：列出最近 10 条，点击条目按类型用 sendPhoto / sendVoice / sendDocument 重新发送。
+- `/draw` 出图带「🔁 重绘」内联按钮（`redraw:<id>`）：用原 prompt 再画一张（同样扣 15 万 token），新图再带重绘按钮。
+- 实测（离线）：files 列表、重发 sendPhoto、tools 子菜单 7 键均正常。

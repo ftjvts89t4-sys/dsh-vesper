@@ -121,6 +121,10 @@ def init_db():
             CREATE TABLE IF NOT EXISTS invite_milestones(
                 uid INTEGER, milestone INTEGER, at TEXT, PRIMARY KEY(uid, milestone)
             );
+            CREATE TABLE IF NOT EXISTS files(
+                id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER, kind TEXT, name TEXT,
+                file_id TEXT, prompt TEXT, at TEXT
+            );
             """
         )
         _ensure_cols(c, "users", {
@@ -744,8 +748,8 @@ def kb_settings(cur=None):
 def kb_tools():
     return {"inline_keyboard": [
         [{"text": "🧩 长期记忆", "callback_data": "memory"}, {"text": "📄 导出上次回复", "callback_data": "export"}],
-        [{"text": "🔊 朗读上次回复", "callback_data": "tts_last"}, {"text": "🧰 技能库", "callback_data": "skills"}],
-        [{"text": "🧹 清空对话", "callback_data": "clear"}],
+        [{"text": "🔊 朗读上次回复", "callback_data": "tts_last"}, {"text": "📂 我的文件", "callback_data": "files"}],
+        [{"text": "🧰 技能库", "callback_data": "skills"}, {"text": "🧹 清空对话", "callback_data": "clear"}],
         [{"text": "⬅️ 返回主菜单", "callback_data": "home"}],
     ]}
 
@@ -1707,6 +1711,61 @@ def handle_callback(cb):
             edit_text(chat_id, mid, "🔥 破甲程度\n当前：" + lv, kb_levels(lv))
         else:
             answer_cb(cb["id"], "未知档位")
+    elif data == "files":
+        answer_cb(cb["id"])
+        kb, n = files_kb(uid)
+        edit_text(chat_id, mid, f"📂 我的文件（最近 {n} 条）\n点击条目重新发送；/draw 生成的图带 🔁 重绘 按钮。", kb)
+    elif data.startswith("file:"):
+        try:
+            fid_row = int(data.split(":", 1)[1])
+        except Exception:  # noqa: BLE001
+            answer_cb(cb["id"], "无效条目"); return
+        with db() as c:
+            row = c.execute("SELECT * FROM files WHERE id=? AND uid=?", (fid_row, uid)).fetchone()
+        if not row or not row["file_id"]:
+            answer_cb(cb["id"], "找不到该文件")
+        else:
+            answer_cb(cb["id"], "发送中…")
+            kind = row["kind"]
+            try:
+                if kind in ("photo", "image"):
+                    call("sendPhoto", {"chat_id": chat_id, "photo": row["file_id"]})
+                elif kind == "voice":
+                    call("sendVoice", {"chat_id": chat_id, "voice": row["file_id"]})
+                else:
+                    call("sendDocument", {"chat_id": chat_id, "document": row["file_id"]})
+            except Exception as e:  # noqa: BLE001
+                print("file resend err", e, flush=True)
+                send(chat_id, "⚠️ 重新发送失败。")
+    elif data.startswith("redraw:"):
+        try:
+            rid = int(data.split(":", 1)[1])
+        except Exception:  # noqa: BLE001
+            answer_cb(cb["id"], "无效条目"); return
+        with db() as c:
+            row = c.execute("SELECT * FROM files WHERE id=? AND uid=?", (rid, uid)).fetchone()
+        if not row or not row["prompt"]:
+            answer_cb(cb["id"], "找不到原图描述")
+        else:
+            answer_cb(cb["id"], "🔁 重绘中…")
+            icost = int((CFG.get("image") or {}).get("cost_tokens", 150000))
+            if not is_admin(uid) and (get_user(uid).get("balance") or 0) < icost:
+                send(chat_id, "🔋 余额不足。")
+            else:
+                try:
+                    img = draw_image(row["prompt"])
+                    if not is_admin(uid):
+                        add_balance(uid, -icost)
+                    new_id = add_file(uid, "image", "draw.png", None, row["prompt"])
+                    kb = {"inline_keyboard": [[{"text": "🔁 重绘", "callback_data": f"redraw:{new_id}"}]]} if new_id else None
+                    resp = send_photo_bytes(chat_id, img, "🎨 " + row["prompt"][:200], kb)
+                    ph = (((resp or {}).get("result") or {}).get("photo") or [])
+                    if new_id and ph:
+                        with DB_LOCK, db() as c:
+                            c.execute("UPDATE files SET file_id=? WHERE id=?", (ph[-1]["file_id"], new_id)); c.commit()
+                except Exception as e:  # noqa: BLE001
+                    print("redraw err", e, flush=True)
+                    send(chat_id, "⚠️ 重绘失败：" + str(e)[:120])
     elif data == "tts_last":
         answer_cb(cb["id"])
         reply = (get_user(uid) or {}).get("last_reply") or ""
@@ -1908,6 +1967,7 @@ def handle_media(msg, uid, chat_id):
     doc = msg.get("document") or {}
     if msg.get("photo"):
         fid = msg["photo"][-1]["file_id"]
+        add_file(uid, "photo", "photo.jpg", fid)
         data, _fp = _tg_download(fid)
         if not data:
             send(chat_id, "⚠️ 图片下载失败。")
@@ -1919,6 +1979,7 @@ def handle_media(msg, uid, chat_id):
     fname = (doc.get("file_name") or "file").lower()
     if not fid:
         return
+    add_file(uid, "document", doc.get("file_name") or "file", fid)
     data, _fp = _tg_download(fid)
     if not data:
         send(chat_id, "⚠️ 文件下载失败。")
@@ -1983,6 +2044,51 @@ def send_audio_wav(chat_id, wav_bytes, caption="🔊 朗读"):
         send(chat_id, "⚠️ 语音发送失败。")
 
 
+def add_file(uid, kind, name, file_id=None, prompt=None):
+    try:
+        with DB_LOCK, db() as c:
+            cur = c.execute("INSERT INTO files(uid,kind,name,file_id,prompt,at) VALUES(?,?,?,?,?,?)",
+                            (uid, kind, (name or "")[:120], file_id, (prompt or "")[:500], datetime.now().isoformat()))
+            c.commit()
+            return cur.lastrowid
+    except Exception as e:  # noqa: BLE001
+        print("add_file err", e, flush=True)
+        return None
+
+
+def send_photo_bytes(chat_id, img, caption, reply_markup=None):
+    boundary = "----vesper" + secrets.token_hex(8)
+    parts = []
+    fields = {"chat_id": str(chat_id), "caption": caption[:900]}
+    if reply_markup is not None:
+        fields["reply_markup"] = json.dumps(reply_markup)
+    for k, v in fields.items():
+        parts.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n".encode())
+    parts.append((f"--{boundary}\r\nContent-Disposition: form-data; name=\"photo\"; filename=\"draw.png\"\r\n"
+                  f"Content-Type: image/png\r\n\r\n").encode() + img + b"\r\n")
+    parts.append(f"--{boundary}--\r\n".encode())
+    req = urllib.request.Request(f"{API}/sendPhoto", data=b"".join(parts),
+                                 headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+    try:
+        with _make_opener().open(req, timeout=60) as r:
+            return json.loads(r.read().decode("utf-8", "ignore"))
+    except Exception as e:  # noqa: BLE001
+        print("sendPhoto err", e, flush=True)
+        return {}
+
+
+def files_kb(uid):
+    with db() as c:
+        rows = c.execute("SELECT id,kind,name,at FROM files WHERE uid=? ORDER BY id DESC LIMIT 10", (uid,)).fetchall()
+    rows_out = []
+    emoji = {"photo": "🖼", "image": "🎨", "document": "📄", "voice": "🎙", "audio": "🔊"}
+    for r in rows:
+        label = f"{emoji.get(r['kind'], '📁')} #{r['id']} {(r['name'] or r['kind'])[:24]}"
+        rows_out.append([{"text": label, "callback_data": f"file:{r['id']}"}])
+    rows_out.append([{"text": "⬅️ 返回工具", "callback_data": "menu:tools"}])
+    return {"inline_keyboard": rows_out}, len(rows)
+
+
 def draw_image(prompt):
     icfg = CFG.get("image") or {}
     if icfg.get("provider") == "openrouter":
@@ -2020,6 +2126,7 @@ def handle_voice(msg, uid, chat_id):
     if (u.get("balance") or 0) <= 0 and not is_admin(uid):
         send(chat_id, "🔋 余额不足。")
         return
+    add_file(uid, "voice", "voice.ogg", fid)
     data, _fp = _tg_download(fid)
     if not data:
         send(chat_id, "⚠️ 语音下载失败。")
@@ -2210,7 +2317,13 @@ def handle_update(upd):
                 img = draw_image(prompt)
                 if not is_admin(uid):
                     add_balance(uid, -icost)
-                call_multipart("sendPhoto", {"chat_id": chat["id"], "caption": "🎨 " + prompt[:200]}, "photo", "draw.png", img, content_type="image/png")
+                new_id = add_file(uid, "image", "draw.png", None, prompt)
+                kb = {"inline_keyboard": [[{"text": "🔁 重绘", "callback_data": f"redraw:{new_id}"}]]} if new_id else None
+                resp = send_photo_bytes(chat["id"], img, "🎨 " + prompt[:200], kb)
+                ph = (((resp or {}).get("result") or {}).get("photo") or [])
+                if new_id and ph:
+                    with DB_LOCK, db() as c:
+                        c.execute("UPDATE files SET file_id=? WHERE id=?", (ph[-1]["file_id"], new_id)); c.commit()
             except Exception as e:  # noqa: BLE001
                 print("draw err", e, flush=True)
                 send(chat["id"], "⚠️ 画图失败：" + str(e)[:120])
