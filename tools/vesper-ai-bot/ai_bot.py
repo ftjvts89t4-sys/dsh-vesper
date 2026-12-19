@@ -1764,10 +1764,16 @@ def handle_redeem(uid, chat_id, code_text):
         if row["used_by"] is not None:
             send(chat_id, "❌ 该卡密已被使用。")
             return True
+        first = not bool((c.execute("SELECT paid_user FROM users WHERE uid=?", (uid,)).fetchone() or {"paid_user": 0})["paid_user"])
+        bonus = int(row["tokens"] * 0.2) if first else 0
         c.execute("UPDATE codes SET used_by=?, used_at=? WHERE code=?", (uid, datetime.now().isoformat(), code))
-        c.execute("UPDATE users SET balance=balance+?, paid_user=1 WHERE uid=?", (row["tokens"], uid))
+        c.execute("UPDATE users SET balance=balance+?, paid_user=1 WHERE uid=?", (row["tokens"] + bonus, uid))
         c.commit()
-    send(chat_id, f"✅ 兑换成功，已到账 {fmt_tokens(row['tokens'])} token！\n当前余额：{fmt_tokens(get_user(uid)['balance'])} token")
+    msg = f"✅ 兑换成功，已到账 {fmt_tokens(row['tokens'])} token！"
+    if bonus:
+        msg += f"\n🎉 首充加赠 20%：+{fmt_tokens(bonus)} token"
+    msg += f"\n当前余额：{fmt_tokens(get_user(uid)['balance'])} token"
+    send(chat_id, msg)
     return True
 
 
@@ -2762,7 +2768,12 @@ def draw_image(prompt):
         q = urllib.parse.quote(full_prompt)
         w, h = _prompt_size(prompt)
         url = f"{icfg.get('pollinations_url', 'https://image.pollinations.ai/prompt/')}{q}?width={w}&height={h}&nologo=true&seed={secrets.randbelow(10**6)}"
-        req = urllib.request.Request(url, headers={"User-Agent": _UA})
+        hdrs = {"User-Agent": _UA}
+        key = (icfg.get("api_key") or "").strip()
+        if key:
+            hdrs["Authorization"] = "Bearer " + key
+            url += "&key=" + urllib.parse.quote(key)
+        req = urllib.request.Request(url, headers=hdrs)
         with _make_opener().open(req, timeout=150) as r:
             data = r.read(6 * 1024 * 1024)
         if data and (data[:3] == b"\xff\xd8\xff" or data[:8] == b"\x89PNG\r\n\x1a\n"):
@@ -2877,8 +2888,13 @@ def handle_update(upd):
                         c.commit()
                 ok, _o = mark_order_paid(o["id"], None, auto_code=False)
                 if ok:
+                    uu2 = get_user(uid) or {}
+                    first = not bool(uu2.get("paid_user"))
+                    bonus = int(o["tokens"] * 0.2) if first else 0
+                    if bonus:
+                        add_balance(uid, bonus)
                     update_user(uid, paid_user=1)
-                    send(uid, f"✅ 支付成功（{sp.get('total_amount')} Stars），已到账 {fmt_tokens(o['tokens'])} token！")
+                    send(uid, f"✅ 支付成功（{sp.get('total_amount')} Stars），已到账 {fmt_tokens(o['tokens'])} token！" + (f"\n🎉 首充加赠 20%：+{fmt_tokens(bonus)} token" if bonus else ""))
                 else:
                     send(uid, "⚠️ 该订单已处理过。")
             else:

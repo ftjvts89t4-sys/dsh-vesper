@@ -503,3 +503,9 @@ DeepSeek 原生 function calling 工具环（最多 2 轮工具 + 1 轮总结，
 - 免费次数加码（零成本/低成本项）：生图 12 张/天（免费 8）、语音转写 5 条/天（免费 3）、朗读 4 条/天（免费 2）。
 - 付费用户不受单用户/全站预算上限约束，全部模型（含 ×4 的 v4-pro）与 strong 破甲档直接可用。
 - 实测：付费用户 draw_quota=(0,12,12)、voice=(0,5,5)/(0,4,4)、9 轮对话历史 14 条；免费用户仍 8/3/2。
+
+## 二十九、v24：首充加赠 20% + Pollinations API key 接入 + 竞品对标
+- 首充加赠：首次付费（Stars / 卡密 / OKPay 确认发码后兑换）到账时自动 +20% token，私聊提示「🎉 首充加赠 20%」。实测 100 万首充 → 120 万，第二次不再加赠。
+- `config.json → image.api_key`：填 Pollinations API key 后，`/draw` 自动带 `Authorization: Bearer <key>` + `&key=` 参数，解除每 45 秒 1 张的 IP 限流（文档：https://enter.pollinations.ai/?ref=image）。
+- 竞品对标（2026 行情）：Telegram AI 托管类 $15–30/月（如 MyOpenClaw $30/月不限量）、自建 DeepSeek 类 ~$2/月按量（MavKa）、X.AI 破甲 bot 每日签到 750–1000 万、邀请 350–500 万（其 token 是虚高计价）。
+- 我们的定位：按量 token 包（10 元 150 万 … 588 元 1.15 亿）+ 首充 20% 加赠 + 付费用户不限量、40 条/分钟、14 条历史、生图 12/天、转写 5/天、朗读 4/天；免费层 3 万/日 + 生图 8 张/日做引流。
