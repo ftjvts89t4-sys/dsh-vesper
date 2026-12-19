@@ -231,11 +231,17 @@ def _post_json(url, payload, headers=None, timeout=60):
     if conns is None:
         conns = {}
         _TLS.conns = conns
-    key = (parts.hostname, timeout)
+    proxy = (CFG.get("network") or {}).get("proxy") or ""
+    key = (parts.hostname, timeout, proxy)
     for attempt in (0, 1):
         conn = conns.get(key)
         if conn is None:
-            conn = http.client.HTTPSConnection(parts.hostname, timeout=timeout)
+            if proxy:
+                pp = urllib.parse.urlsplit(proxy)
+                conn = http.client.HTTPSConnection(pp.hostname, pp.port or 8080, timeout=timeout)
+                conn.set_tunnel(parts.hostname, parts.port or 443)
+            else:
+                conn = http.client.HTTPSConnection(parts.hostname, timeout=timeout)
             conns[key] = conn
         try:
             path = parts.path + ("?" + parts.query if parts.query else "")
@@ -734,9 +740,17 @@ def relay_status():
 _UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36"
 
 
+def _make_opener(extra=None):
+    proxy = (CFG.get("network") or {}).get("proxy") or ""
+    handlers = [urllib.request.ProxyHandler({"http": proxy, "https": proxy})] if proxy else [urllib.request.ProxyHandler({})]
+    if extra:
+        handlers += extra
+    return urllib.request.build_opener(*handlers)
+
+
 def _http_get(url, timeout=15):
     req = urllib.request.Request(url, headers={"User-Agent": _UA, "Accept-Language": "zh-CN,zh;q=0.9"})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
+    with _make_opener().open(req, timeout=timeout) as r:
         raw = r.read(600000)
     return raw.decode("utf-8", "ignore")
 
@@ -820,7 +834,7 @@ def tool_web_fetch(url):
         return "拒绝访问：仅允许公网 http/https 地址"
     try:
         req = urllib.request.Request(url, headers={"User-Agent": _UA, "Accept-Language": "zh-CN,zh;q=0.9"})
-        with urllib.request.build_opener(_SafeRedirect()).open(req, timeout=20) as r:
+        with _make_opener([_SafeRedirect()]).open(req, timeout=20) as r:
             raw = r.read(600000).decode("utf-8", "ignore")
     except Exception as e:  # noqa: BLE001
         return "抓取失败：" + str(e)[:120]
@@ -1466,19 +1480,26 @@ def handle_callback(cb):
     elif data.startswith("buystars:"):
         idx = int(data.split(":")[1])
         t = CFG["tiers"][idx]
+        answer_cb(cb["id"], "账单已发送，请点支付")
+        inv = {
+            "chat_id": chat_id,
+            "title": f"Vesper 破甲 AI · {fmt_tokens(t['tokens'])} token",
+            "description": f"{t['price']} 元档 · {fmt_tokens(t['tokens'])} token（Telegram Stars 支付，支付成功自动到账）",
+            "payload": f"tier:{idx}",
+            "currency": "XTR",
+            "prices": [{"label": "token 包", "amount": stars_price(t)}],
+        }
         try:
-            r = call("createInvoiceLink", {
-                "title": f"Vesper 破甲 AI · {fmt_tokens(t['tokens'])} token",
-                "description": f"{t['price']} 元档 · {fmt_tokens(t['tokens'])} token（Telegram Stars 支付，自动到账）",
-                "payload": f"tier:{idx}", "currency": "XTR",
-                "prices": [{"label": "token 包", "amount": stars_price(t)}],
-            })
-            if r.get("ok"):
-                answer_cb(cb["id"], url=r["result"])
-            else:
-                answer_cb(cb["id"], "创建支付链接失败：" + str(r.get("description"))[:60])
+            r = call("sendInvoice", inv)
+            if not r.get("ok"):
+                # 兜底：发链接按钮
+                link = call("createInvoiceLink", {k: v for k, v in inv.items() if k != "chat_id"})
+                if link.get("ok"):
+                    send(chat_id, f"⭐ 点击下方链接支付：{link['result']}")
+                else:
+                    send(chat_id, "创建账单失败：" + str(r.get("description") or r)[:80])
         except Exception as e:  # noqa: BLE001
-            answer_cb(cb["id"], "创建支付链接失败：" + str(e)[:60])
+            send(chat_id, "创建账单失败：" + str(e)[:80])
 
 
 def handle_admin(msg, uid, chat_id, text):

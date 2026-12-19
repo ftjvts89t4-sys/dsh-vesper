@@ -294,3 +294,14 @@ DeepSeek 原生 function calling 工具环（最多 2 轮工具 + 1 轮总结，
 ### 4) 回归验证
 - 离线：拼接攻击拦截 ✅、角色扮演加固注入 ✅、硬话术拦截 ✅、SSRF ✅、外部注入清洗 ✅、记忆注入拦截 ✅。
 - 在线：正常问题仍 3 秒级回复（「只回复数字 88」→ 88，消耗 336 token）。
+
+## 十三、v8（2026-12-19）：Stars 支付修复 + 出口 IP 可配
+
+### 1) Telegram Stars 支付修复
+- 之前点档位没反应：`answerCallbackQuery(url=createInvoiceLink 链接)` 在 Telegram Web A 不会打开。
+- 改为 `sendInvoice(currency="XTR")` 直接发账单卡片；实测 18:41 点击「⭐ 50 Stars · 150 万 token」弹出了账单卡（Pay ⭐50）。支付成功后 `successful_payment` 自动到账。
+
+### 2) 出口网络 / 代理
+- 机器人默认走运行环境网络出口（本机探测：18.182.14.88，AWS 东京 NRT；直连探测 ipip.net 显示 120.208.163.118 中国移动山西晋中）。
+- 新增 `config.json → network.proxy`：留空=直连；填 `http://host:port`（如本地 Clash/V2Ray 的 HTTP 代理）则 Telegram / DeepSeek / 联网工具全部走该代理出口。
+- 另外可把 `ai_bot.py` 拷到自己的服务器跑（ip/出口就是服务器的），或在本机关掉代理让流量走运营商直连。
