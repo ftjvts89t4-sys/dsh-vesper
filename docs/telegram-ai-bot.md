@@ -547,3 +547,13 @@ DeepSeek 原生 function calling 工具环（最多 2 轮工具 + 1 轮总结，
 - 截图里的 `pollinations.ai` 水印来自旧版免费经典接口 `image.pollinations.ai`（19:28 的图，那时还没配 key；nologo 参数在当时无效）。
 - 现在已配置 `image.api_key` 走 `gen.pollinations.ai/image?model=black-forest-labs/flux.1-schnell`，实测 1024×1024 出图无任何水印（/tmp/gen_live2.jpg 验证）；且 key 存在时不再回退到经典接口（不会出现带水印的图）。
 - key 配额用尽时直接提示画图失败/稍后重试，不降级到带水印通道。
+
+## 三十六、v31：多模型无水印生图 + 自动换模型
+- `image.models` 三个可用且无水印的开源模型（都用 gen.pollinations.ai + `sk_` key，实测均出 JPEG）：
+  `black-forest-labs/flux.1-schnell`（0.002）、`tongyi-mai/z-image-turbo`（0.004）、`openmoss/moss-image`（0.002）。
+  实测不可用（402 需付费余额）：muse-image-2、qwen-image-2.1-turbo、seedream-5.0-flash、gemini-2.5-flash-image 等。
+- 自动换模型：每次 `/draw` 按列表**轮换**（flux → z-image → moss → 循环）；某模型失败/限流/402 时**自动换下一个**重试，全部失败才报错；限流提示 `BUSY:N`，额度提示 `quota`，均不扣费。
+- 破甲：三个模型都是开放权重/低审查模型，配合 `rewrite_map` + `adult_suffix` 继续生效；不传 `safe`。
+- 仍有限制：免费 15 张/天、付费 20 张/天，超出 12 万 token/张。
+- 聊天模型的自动兜底：`relay.fallback=["deepseek-v4-pro"]`（主模型失败自动切）。
+- 实测：连续 3 次 draw_image 分别命中 flux→z-image→moss（rotation 1→2→0）。

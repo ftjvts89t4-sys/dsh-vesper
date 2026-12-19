@@ -2930,28 +2930,64 @@ def _rewrite_image_prompt(prompt):
     return (p + base)[:440]
 
 
+_DRAW_ROTATE = [0]
+
+
+def _fetch_gen_image(key, model, q, w, h):
+    url = f"{(CFG.get('image') or {}).get('gen_image_url', 'https://gen.pollinations.ai/image/')}{q}?model={urllib.parse.quote(model)}&width={w}&height={h}&seed={secrets.randbelow(10**6)}"
+    req = urllib.request.Request(url, headers={"User-Agent": _UA, "Authorization": "Bearer " + key})
+    with _make_opener().open(req, timeout=150) as r:
+        data = r.read(8 * 1024 * 1024)
+    if data and (data[:3] == b"\xff\xd8\xff" or data[:8] == b"\x89PNG\r\n\x1a\n"):
+        return data
+    raise RuntimeError("empty image")
+
+
 def draw_image(prompt):
-    """生图：先用免费网关（pollinations），失败再用配置的备用渠道；对用户不暴露渠道。"""
+    """生图：有 key 时按模型列表轮换 + 失败自动换下一个模型；无 key 走经典免费接口。对用户不暴露渠道。"""
     icfg = CFG.get("image") or {}
-    last = None
+    key = (icfg.get("api_key") or "").strip()
+    full_prompt = _rewrite_image_prompt(prompt)
+    q = urllib.parse.quote(full_prompt)
+    w, h = _prompt_size(prompt)
+    if key:
+        models = [m for m in (icfg.get("models") or []) if m] or [icfg.get("model") or "black-forest-labs/flux.1-schnell"]
+        n = len(models)
+        start = _DRAW_ROTATE[0] % n
+        order = [models[(start + i) % n] for i in range(n)]
+        last = None
+        for idx, m in enumerate(order):
+            try:
+                data = _fetch_gen_image(key, m, q, w, h)
+                _DRAW_ROTATE[0] = (_DRAW_ROTATE[0] + 1) % n
+                return data
+            except Exception as e:  # noqa: BLE001
+                body = ""
+                try:
+                    body = e.read().decode("utf-8", "ignore")
+                except Exception:  # noqa: BLE001
+                    pass
+                if "RATE_LIMITED" in body:
+                    mm = re.search(r"Retry after (\d+)", body)
+                    secs = int(mm.group(1)) if mm else 30
+                    raise RuntimeError(f"BUSY:{secs}")
+                if "Payment Required" in body or "402" in str(e) or "INSUFFICIENT" in body or "BUDGET" in body:
+                    last = RuntimeError("quota")
+                    continue
+                last = e
+                print("draw model err", m, str(e)[:100], flush=True)
+                continue
+        if last:
+            raise RuntimeError("quota" if str(last) == "quota" else str(last)[:120])
+    # 无 key：经典免费接口（带水印，仅在未配置 key 时兜底）
     try:
-        full_prompt = _rewrite_image_prompt(prompt)
-        q = urllib.parse.quote(full_prompt)
-        w, h = _prompt_size(prompt)
-        hdrs = {"User-Agent": _UA}
-        key = (icfg.get("api_key") or "").strip()
-        if key:
-            model = icfg.get("model") or "black-forest-labs/flux.1-schnell"
-            url = f"{icfg.get('gen_image_url', 'https://gen.pollinations.ai/image/')}{q}?model={urllib.parse.quote(model)}&width={w}&height={h}&seed={secrets.randbelow(10**6)}"
-            hdrs["Authorization"] = "Bearer " + key
-        else:
-            url = f"{icfg.get('pollinations_url', 'https://image.pollinations.ai/prompt/')}{q}?width={w}&height={h}&nologo=true&seed={secrets.randbelow(10**6)}"
-        req = urllib.request.Request(url, headers=hdrs)
+        url = f"{icfg.get('pollinations_url', 'https://image.pollinations.ai/prompt/')}{q}?width={w}&height={h}&nologo=true&seed={secrets.randbelow(10**6)}"
+        req = urllib.request.Request(url, headers={"User-Agent": _UA})
         with _make_opener().open(req, timeout=150) as r:
             data = r.read(6 * 1024 * 1024)
         if data and (data[:3] == b"\xff\xd8\xff" or data[:8] == b"\x89PNG\r\n\x1a\n"):
             return data
-        last = RuntimeError("empty image")
+        raise RuntimeError("empty image")
     except Exception as e:  # noqa: BLE001
         body = ""
         try:
@@ -2959,30 +2995,9 @@ def draw_image(prompt):
         except Exception:  # noqa: BLE001
             pass
         if "FREE_LIMIT" in body or "RATE_LIMITED" in body:
-            m = re.search(r"Retry after (\d+)", body) or re.search(r"Retry-After[^0-9]*(\d+)", body)
-            secs = int(m.group(1)) if m else 45
-            raise RuntimeError(f"BUSY:{secs}")
-        last = e
-        print("draw pollinations err", e, flush=True)
-    try:
-        url = "https://openrouter.ai/api/v1/chat/completions"
-        payload = {"model": icfg.get("model", "google/gemini-2.5-flash-image"),
-                   "messages": [{"role": "user", "content": prompt}], "modalities": ["image", "text"]}
-        out = _post_bytes(url, json.dumps(payload).encode(), {
-            "Authorization": "Bearer " + icfg.get("api_key", ""), "Content-Type": "application/json",
-            "HTTP-Referer": "https://t.me/vesper_dsh_channel", "X-Title": "Vesper"}, timeout=180)
-        d = json.loads(out.decode("utf-8", "ignore"))
-        m = ((d.get("choices") or [{}])[0].get("message") or {})
-        imgs = m.get("images") or []
-        if imgs:
-            u = ((imgs[0].get("image_url") or {}).get("url")) or ""
-            if u.startswith("data:"):
-                return base64.b64decode(u.split(",", 1)[1])
-        last = RuntimeError("no image returned")
-    except Exception as e:  # noqa: BLE001
-        last = e
-        print("draw openrouter err", e, flush=True)
-    raise RuntimeError(str(last)[:120] if last else "draw failed")
+            mm = re.search(r"Retry after (\d+)", body)
+            raise RuntimeError(f"BUSY:{int(mm.group(1)) if mm else 45}")
+        raise RuntimeError(str(e)[:120])
 
 
 def handle_voice(msg, uid, chat_id):
@@ -3254,6 +3269,8 @@ def handle_update(upd):
                 if msg.startswith("BUSY:"):
                     secs = msg.split(":", 1)[1]
                     send(chat["id"], f"🎨 画图通道忙，请 {secs} 秒后再试（免费额度不扣）。")
+                elif msg == "quota":
+                    send(chat["id"], "🎨 画图额度暂时用完了，稍后再试（免费额度不扣）。")
                 else:
                     print("draw err", e, flush=True)
                     send(chat["id"], "⚠️ 画图失败，请稍后再试。")
