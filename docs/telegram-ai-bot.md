@@ -384,3 +384,28 @@ DeepSeek 原生 function calling 工具环（最多 2 轮工具 + 1 轮总结，
 1. `okpay.receiver`：你的 OKPay 收款账号（或收款链接 `okpay.link`）
 2. `usdt.address`：USDT TRC20 收款地址（如不用可留）
 3. `cryptobot.api_token`（可选）：在 @CryptoBot → Crypto Pay 创建 API token 填进来，即可自动生成加密货币账单并自动到账
+
+## 二十、v15：对接 Telegram 里的 OKPay 机器人（@okpay 钱包）商户 API
+确认：用户说的是 Telegram 里的 **OKPay 钱包机器人（@okpay，okpay.pro）**，不是网页版 OKPay。已按它的商户网关 API 实现：
+- 网关：`https://api.okaypay.me` + 前缀（默认 `/shop`），POST 表单 `id=shop_id, timestamp, nonce, sign`。
+- 签名：参数扁平化（嵌套用点号）→ 去掉 sign/空值 → 按 key 排序拼 `k=v&k=v` → `HMAC-SHA256(token, base)` 大写 hex。响应和回调都用同样方式验签（`hmac.compare_digest`）。
+- 下单 `POST /payLink`：`amount(USDT) · coin=USDT · unique_id=订单ref · name` → 返回 `pay_url`（用户在 @okpay 里付款）→ 存 `orders.pay_url/provider_order/pay_amount`。
+- 查单 `POST /checkDeposit`（unique_id=ref）→ `data.status==1` 即已支付 → `mark_order_paid()`（幂等）→ 自动生成一次性充值码私聊发给用户 → `/redeem` 到账。
+- 主循环每轮轮询最多 2 笔 pending 的 OKPay 订单（30 分钟有效期）；用户点「✅ 我已完成支付」也会立即查一次；仍未到账则回退到手动提交 txid → 管理员 `/okpay <ref> confirm`。
+- 人民币→USDT 按 `payments.okpay.cny_per_usdt`（默认 7.2）换算。
+- 防钻空子：订单唯一 ref、金额由服务端固定、响应验签、幂等入账、30 分钟过期、下单限频（3 个未完成 / 10 单每小时）、卡密限试。
+
+### 你需要填的（`config.json → payments.okpay`）
+```json
+"okpay": {
+  "enabled": true,
+  "base_url": "https://api.okaypay.me",
+  "prefix": "/shop",
+  "shop_id": "你的 OKPay 商户 ID",
+  "token": "你的 OKPay 商户 Token",
+  "coin": "USDT",
+  "cny_per_usdt": 7.2,
+  "receiver": "（可选）手动收款时显示的 @okpay 收款账号/链接"
+}
+```
+填好 shop_id + token 即自动出支付链接、自动查单、自动发码；不填则走手动确认（显示 receiver + 用户提交 txid + 管理员 `/okpay <ref> confirm`）。

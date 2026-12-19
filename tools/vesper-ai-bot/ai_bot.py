@@ -23,6 +23,8 @@ import sqlite3
 import threading
 import time
 import unicodedata
+import hmac
+import hashlib
 import http.client
 import socket
 import ipaddress
@@ -133,6 +135,7 @@ def init_db():
             """
         )
         _ensure_cols(c, "codes", {"expires_at": "REAL", "note": "TEXT"})
+        _ensure_cols(c, "orders", {"pay_url": "TEXT", "provider_order": "TEXT", "pay_amount": "TEXT"})
         _ensure_cols(c, "users", {
             "banned": "INTEGER DEFAULT 0",
             "muted_until": "REAL DEFAULT 0",
@@ -892,6 +895,135 @@ def notify_admin_order(order, extra=""):
         send(aid, txt)
     except Exception:  # noqa: BLE001
         pass
+
+
+# ---------------- OKPay (@okpay Telegram wallet) Merchant API ----------------
+def _ok_walk(prefix, value, out):
+    if isinstance(value, dict):
+        for k, v in value.items():
+            _ok_walk(f"{prefix}.{k}" if prefix else str(k), v, out)
+        return
+    if value is None:
+        return
+    if isinstance(value, bool):
+        out[prefix] = "true" if value else "false"; return
+    if isinstance(value, (int, float)):
+        out[prefix] = str(value); return
+    if isinstance(value, str):
+        if value != "":
+            out[prefix] = value
+        return
+    out[prefix] = str(value)
+
+
+def ok_build_base(params):
+    flat = {}
+    for k, v in params.items():
+        if k == "sign":
+            continue
+        _ok_walk(str(k), v, flat)
+    return "&".join(f"{k}={flat[k]}" for k in sorted(flat))
+
+
+def ok_sign(params, token):
+    base = ok_build_base(params)
+    return hmac.new(token.encode(), base.encode(), hashlib.sha256).hexdigest().upper()
+
+
+def ok_verify(payload, token):
+    sign = str((payload or {}).get("sign") or "").upper()
+    return bool(sign) and hmac.compare_digest(ok_sign(payload or {}, token), sign)
+
+
+def ok_cfg():
+    return pay_cfg().get("okpay") or {}
+
+
+def ok_enabled():
+    c = ok_cfg()
+    return bool(c.get("enabled", True) and c.get("shop_id") and c.get("token"))
+
+
+def ok_post(path, biz):
+    c = ok_cfg()
+    token = c.get("token") or ""
+    if not token or not c.get("shop_id"):
+        return {"ok": False, "error": "OKPay 未配置 shop_id / token"}
+    params = dict(biz)
+    params["id"] = c.get("shop_id")
+    params["timestamp"] = int(time.time())
+    params["nonce"] = secrets.token_hex(8)
+    params["sign"] = ok_sign(params, token)
+    url = (c.get("base_url") or "https://api.okaypay.me").rstrip("/") + (c.get("prefix") or "/shop") + path
+    body = urllib.parse.urlencode(params).encode()
+    req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/x-www-form-urlencoded", "User-Agent": "VesperBot/1.0"})
+    try:
+        with _make_opener().open(req, timeout=20) as r:
+            raw = r.read().decode("utf-8", "ignore")
+        payload = json.loads(raw)
+    except Exception as e:  # noqa: BLE001
+        return {"ok": False, "error": "连接 OKPay 失败：" + str(e)[:120]}
+    if str(payload.get("status", "")).lower() != "success":
+        return {"ok": False, "error": str(payload.get("msg") or "网关返回失败")[:160], "raw": raw[:300]}
+    if not ok_verify(payload, token):
+        return {"ok": False, "error": "OKPay 响应验签失败", "raw": raw[:300]}
+    return {"ok": True, "data": payload.get("data") or {}}
+
+
+def okpay_amount_usdt(amount_cny):
+    c = ok_cfg()
+    rate = float(c.get("cny_per_usdt", 7.2))
+    return round(float(amount_cny) / rate, 2)
+
+
+def okpay_create(order):
+    c = ok_cfg()
+    amt = okpay_amount_usdt(order["amount_cny"])
+    biz = {"amount": f"{amt:.2f}", "coin": c.get("coin", "USDT"), "unique_id": order["ref"],
+           "name": f"Vesper AI {fmt_tokens(order['tokens'])} token"}
+    if c.get("return_url"):
+        biz["return_url"] = c["return_url"]
+    r = ok_post("/payLink", biz)
+    if not r.get("ok"):
+        return r
+    d = r["data"]
+    pay_url = str(d.get("pay_url") or "")
+    oid = str(d.get("order_id") or "")
+    if not pay_url:
+        return {"ok": False, "error": "OKPay 未返回支付链接"}
+    with DB_LOCK, db() as c2:
+        c2.execute("UPDATE orders SET pay_url=?, provider_order=?, pay_amount=? WHERE id=?", (pay_url, oid, f"{amt:.2f}", order["id"]))
+        c2.commit()
+    return {"ok": True, "pay_url": pay_url, "order_id": oid, "amount": f"{amt:.2f}"}
+
+
+def okpay_check(order):
+    r = ok_post("/checkDeposit", {"unique_id": order["ref"]})
+    if not r.get("ok"):
+        return False, r.get("error")
+    try:
+        st = int((r.get("data") or {}).get("status") or 0)
+    except Exception:  # noqa: BLE001
+        st = 0
+    return st == 1, None
+
+
+def poll_okpay_orders(max_check=2):
+    """轮询 pending 的 OKPay 订单（查单兜底），每轮最多查 max_check 单。"""
+    if not ok_enabled():
+        return
+    try:
+        with db() as c:
+            rows = c.execute("SELECT * FROM orders WHERE provider='okpay' AND status='pending' AND pay_url IS NOT NULL AND expires_at>? ORDER BY id LIMIT ?", (time.time(), max_check)).fetchall()
+        for r in rows:
+            o = dict(r)
+            paid, err = okpay_check(o)
+            if paid:
+                ok, oo = mark_order_paid(o["id"], auto_code=True)
+                if ok:
+                    notify_admin_order(oo, "OKPay 自动查单：已到账")
+    except Exception as e:  # noqa: BLE001
+        print("okpay poll err", e, flush=True)
 
 
 # ================================================================ keyboards
@@ -1813,6 +1945,16 @@ def handle_callback(cb):
         answer_cb(cb["id"], "订单已创建")
         kb = {"inline_keyboard": [[{"text": "✅ 我已完成支付", "callback_data": f"okpay_paid:{order['id']}"}],
                                   [{"text": "❌ 取消订单", "callback_data": f"pay_cancel:{order['id']}"}]]}
+        if ok_enabled():
+            r = okpay_create(order)
+            if r.get("ok"):
+                amt = r.get("amount") or okpay_amount_usdt(order["amount_cny"])
+                kb["inline_keyboard"].insert(0, [{"text": f"💳 去 OKPay 支付 {amt} USDT", "url": r["pay_url"]}])
+                txt = (f"💎 OKPay 充值 ¥{order['amount_cny']}\n订单号：{order['ref']}\n应付：{amt} USDT（约 ¥{order['amount_cny']}）\n"
+                       f"1) 点下面按钮打开 OKPay 支付\n2) 付完会自动到账（系统每 15 秒查单）\n3) 若 1 分钟没到账，点「✅ 我已完成支付」重查\n⏳ 30 分钟内有效")
+                edit_text(chat_id, mid, txt, kb)
+                return
+            print("okpay create err", r.get("error"), flush=True)
         edit_text(chat_id, mid, okpay_text(order["amount_cny"], order["ref"]), kb)
     elif data.startswith("usdt:"):
         idx = int(data.split(":", 1)[1])
@@ -1848,6 +1990,16 @@ def handle_callback(cb):
             if o["provider"] == "usdt" and (pay_cfg().get("cryptobot") or {}).get("api_token"):
                 if cryptobot_check(o):
                     return
+            if o["provider"] == "okpay" and o.get("pay_url"):
+                paid, err = okpay_check(o)
+                if paid:
+                    ok, oo = mark_order_paid(o["id"], auto_code=True)
+                    if ok:
+                        answer_cb(cb["id"], "已到账")
+                        send(chat_id, f"✅ OKPay 到账确认（{o['ref']}），充值码已发送，请查收上方消息。")
+                        return
+                else:
+                    send(chat_id, "⏳ OKPay 暂未查到到账，请稍等几秒后再点「我已完成支付」，或直接发送交易单号。")
             PENDING[uid] = ("txid", oid)
             send(chat_id, f"请发送交易单号 / 交易哈希（txid）或转账凭证文字说明（订单 {o['ref']}）：")
     elif data.startswith("pay_cancel:"):
@@ -2713,6 +2865,7 @@ def main():
         try:
             handle_reminders()
             expire_orders()
+            poll_okpay_orders()
             res = call("getUpdates", {"offset": offset, "timeout": 25}, timeout=40)
             for upd in res.get("result", []):
                 offset = upd["update_id"] + 1
