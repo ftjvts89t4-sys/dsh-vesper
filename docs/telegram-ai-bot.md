@@ -305,3 +305,9 @@ DeepSeek 原生 function calling 工具环（最多 2 轮工具 + 1 轮总结，
 - 机器人默认走运行环境网络出口（本机探测：18.182.14.88，AWS 东京 NRT；直连探测 ipip.net 显示 120.208.163.118 中国移动山西晋中）。
 - 新增 `config.json → network.proxy`：留空=直连；填 `http://host:port`（如本地 Clash/V2Ray 的 HTTP 代理）则 Telegram / DeepSeek / 联网工具全部走该代理出口。
 - 另外可把 `ai_bot.py` 拷到自己的服务器跑（ip/出口就是服务器的），或在本机关掉代理让流量走运营商直连。
+
+## 十四、v9：加入联系方式（主机器人/频道/群/X/GitHub/邮箱）
+- `config.json → contact`：`main_bot`(@vesper_dsh_bot)、`channel`(@vesper_dsh_channel)、`group`(@vesper_dsh_chat)、`x`(@wIZaRMqTD570748)、`github`、`email`。
+- 主面板新增「🤖 主机器人」「🔗 联系方式」按钮；主键盘下方有「🤖 主机器人」「📢 官方频道」「👥 加入交流群」。
+- `/contact` 命令 + 「🔗 联系方式」回调：返回完整联系卡片（带 5 个可点按钮）。
+- 面板文案显示：主机器人 · 频道 · X · GitHub（/contact 查看全部）。

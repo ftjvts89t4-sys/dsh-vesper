@@ -617,7 +617,8 @@ def kb_main():
         [{"text": "🧩 长期记忆", "callback_data": "memory"}, {"text": "📄 导出上次回复", "callback_data": "export"}],
         [{"text": "🧰 技能库", "callback_data": "skills"}, {"text": "🧹 清空对话", "callback_data": "clear"}],
         [{"text": "📊 模型状态", "callback_data": "status"}],
-        [{"text": "👥 加入交流群", "url": CFG["group_url"]}],
+        [{"text": "🔗 联系方式", "callback_data": "contact"}, {"text": "🤖 主机器人", "url": (CFG.get("contact") or {}).get("main_bot") or "https://t.me/vesper_dsh_bot"}],
+        [{"text": "📢 官方频道", "url": (CFG.get("contact") or {}).get("channel") or CFG["channel_url"]}, {"text": "👥 加入交流群", "url": CFG["group_url"]}],
     ]}
 
 
@@ -690,6 +691,41 @@ def stars_price(t):
     return int(t.get("stars") or max(1, round(t["price"] * 5)))
 
 
+def contact_lines():
+    c = CFG.get("contact") or {}
+    rows = []
+    if c.get("main_bot"): rows.append(f"🤖 主机器人：{c.get('main_bot_name', '')} {c['main_bot']}")
+    if c.get("channel"): rows.append(f"📢 频道：{c.get('channel_name', '')} {c['channel']}")
+    if c.get("group"): rows.append(f"👥 交流群：{c.get('group_name', '')} {c['group']}")
+    if c.get("x"): rows.append(f"🐦 X：{c.get('x_name', '')} {c['x']}")
+    if c.get("github"): rows.append(f"💻 GitHub：{c['github']}")
+    if c.get("email"): rows.append(f"✉️ 反馈：{c['email']}")
+    return rows
+
+
+def contact_text():
+    lines = contact_lines()
+    return "🔗 Vesper 联系方式\n\n" + "\n".join(lines) if lines else "🔗 联系方式未配置"
+
+
+def kb_contact():
+    c = CFG.get("contact") or {}
+    rows = []
+    r1 = []
+    if c.get("main_bot"): r1.append({"text": "🤖 主机器人", "url": c["main_bot"]})
+    if c.get("channel"): r1.append({"text": "📢 频道", "url": c["channel"]})
+    if r1: rows.append(r1)
+    r2 = []
+    if c.get("group"): r2.append({"text": "👥 交流群", "url": c["group"]})
+    if c.get("x"): r2.append({"text": "🐦 X", "url": c["x"]})
+    if r2: rows.append(r2)
+    r3 = []
+    if c.get("github"): r3.append({"text": "💻 GitHub", "url": c["github"]})
+    r3.append({"text": "⬅️ 返回主菜单", "callback_data": "home"})
+    rows.append(r3)
+    return {"inline_keyboard": rows}
+
+
 def panel_text(u):
     speed = (CFG.get("speeds") or {}).get(u.get("speed") or CFG.get("default_speed", "balanced"), {}).get("label", "")
     mode = (CFG.get("modes") or {}).get(u.get("mode") or "allround", {}).get("label", "")
@@ -699,7 +735,8 @@ def panel_text(u):
         f"🧠 当前模型：{u.get('model') or CFG['relay']['default_model']} · {speed} · {mode} · 破甲 {u.get('level') or CFG.get('default_level', 'standard')} · 窗口 {slot}\n"
         f"🔋 当前余额：{fmt_tokens(u['balance'])} token（今日已用 {fmt_tokens(u.get('used_today', 0))} · {u.get('used_calls_today', 0)} 次）\n"
         f"🎁 每日免费领 {fmt_tokens(CFG['free_daily_tokens'])} · 有效邀请 {fmt_tokens(CFG['invite_reward_tokens'])}/人（不封顶）\n"
-        f"👤 交流群：{CFG['group_url']}\n"
+        f"👤 交流群：{CFG.get('group_url')}\n"
+        f"🤖 主机器人：{(CFG.get('contact') or {}).get('main_bot_name', '@vesper_dsh_bot')} · 📢 频道：{(CFG.get('contact') or {}).get('channel_name', '@vesper_dsh_channel')} · 🐦 X · 💻 GitHub（/contact 查看全部）\n"
         "🈲 禁止内容：政府/国家类站点、渗透备案、诈骗、赌博、毒品、伪造证件、未成年色情、暴力恐怖等违法违纪内容；严禁小号/机刷。\n\n"
         "直接发消息开始对话；/invite 邀请 · /mode 场景 · /speed 速度 · /memory 记忆 · /remind 10m 事项 提醒 · /export 导出上次回复"
     )
@@ -1470,6 +1507,9 @@ def handle_callback(cb):
         set_history(uid, get_slot(uid), [])
         answer_cb(cb["id"], "已清空当前窗口对话")
         send(chat_id, f"🧹 对话 {'A' if get_slot(uid) == 0 else 'B'} 已清空。")
+    elif data == "contact":
+        answer_cb(cb["id"])
+        edit_text(chat_id, mid, contact_text(), kb_contact())
     elif data == "skills":
         answer_cb(cb["id"])
         edit_text(chat_id, mid, SKILLS_TEXT, kb_back())
@@ -1738,6 +1778,9 @@ def handle_update(upd):
                 except Exception:  # noqa: BLE001
                     send(chat["id"], reply[:3900])
             return
+        if cmd == "/contact":
+            send(chat["id"], contact_text(), kb_contact())
+            return
         if cmd == "/skills":
             if is_admin(uid):
                 send(chat["id"], SKILLS_TEXT)
@@ -1749,7 +1792,7 @@ def handle_update(upd):
             send(chat["id"], f"💳 充值余额\n\n{tiers}\n\n点下面档位用 Telegram Stars 支付自动到账，或 /redeem 卡密。", kb_recharge())
             return
         if cmd == "/help":
-            send(chat["id"], "命令：/start 主菜单 · /balance 余额 · /buy 充值 · /redeem 卡密 · /invite 邀请 · /model 换模型 · /speed 速度 · /level 破甲程度 · /mode 场景 · /memory 记忆 · /remind 10m 事项 提醒 · /export 导出上次回复 · /clear 清空对话 · /skills 技能库 · /help")
+            send(chat["id"], "命令：/start 主菜单 · /balance 余额 · /buy 充值 · /redeem 卡密 · /invite 邀请 · /model 换模型 · /speed 速度 · /level 破甲程度 · /mode 场景 · /memory 记忆 · /remind 10m 事项 提醒 · /export 导出上次回复 · /clear 清空对话 · /skills 技能库 · /contact 联系方式 · /help")
             return
         send(chat["id"], "未知命令，发送 /start 打开主菜单。")
         return
