@@ -16,6 +16,7 @@
 import base64
 import binascii
 import json
+import math
 import os
 import re
 import secrets
@@ -132,6 +133,9 @@ def init_db():
             );
             CREATE TABLE IF NOT EXISTS payment_charges(
                 charge_id TEXT PRIMARY KEY, order_id INTEGER, at TEXT
+            );
+            CREATE TABLE IF NOT EXISTS price_state(
+                k TEXT PRIMARY KEY, v TEXT, at REAL
             );
             CREATE TABLE IF NOT EXISTS key_stats(
                 k TEXT PRIMARY KEY, calls INTEGER DEFAULT 0, oks INTEGER DEFAULT 0, fails INTEGER DEFAULT 0,
@@ -1492,6 +1496,107 @@ def relay_chat(model, messages, max_tokens=None, temperature=None, tools=None, t
         raise
 
 
+PRICE_BASE_PER_M = 6.6667  # 1× 倍率对应售价：10 元 = 150 万 token
+
+
+def _save_config():
+    try:
+        with DB_LOCK, db() as c:
+            pass
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        tmp = CFG_PATH + ".tmp"
+        open(tmp, "w").write(json.dumps(CFG, ensure_ascii=False, indent=2))
+        os.replace(tmp, CFG_PATH)
+        try:
+            os.chmod(CFG_PATH, 0o600)
+        except Exception:  # noqa: BLE001
+            pass
+    except Exception as e:  # noqa: BLE001
+        print("save config err", e, flush=True)
+
+
+def _fetch_deepseek_prices():
+    """抓官方定价页并解析出每个模型的峰/谷成本（¥/百万 token，按混合假设折算）。"""
+    pcfg = CFG.get("pricing") or {}
+    url = pcfg.get("page_url") or "https://api-docs.deepseek.com/zh-cn/quick_start/pricing"
+    req = urllib.request.Request(url, headers={"User-Agent": _UA})
+    with _make_opener().open(req, timeout=25) as r:
+        h = r.read(200000).decode("utf-8", "ignore")
+    t = re.sub(r"<script.*?</script>|<style.*?</style>", "", h, flags=re.S)
+    t = html.unescape(re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", t)))
+    num = r"(\d+(?:\.\d+)?)元"
+    def grab(label):
+        m = re.search(label + r"\s*空闲时段\s*" + num + r"\s*" + num + r"\s*高峰时段\s*" + num + r"\s*" + num, t)
+        if not m:
+            return None
+        return {"off": [float(m.group(1)), float(m.group(2))], "peak": [float(m.group(3)), float(m.group(4))]}
+    hit = grab(r"百万tokens输入\s*（缓存命中）")
+    miss = grab(r"百万tokens输入\s*（缓存未命中）")
+    out = grab(r"百万tokens输出")
+    if not (hit and miss and out):
+        raise RuntimeError("parse pricing failed")
+    hs = float(pcfg.get("blend_cache_hit_share", 0.7))
+    os_ = float(pcfg.get("blend_output_share", 0.3))
+    names = ["deepseek-flash", "deepseek-v4-pro"]
+    res = {}
+    for i, nm in enumerate(names):
+        entry = {}
+        for bucket in ("off", "peak"):
+            inp = hs * hit[bucket][i] + (1 - hs) * miss[bucket][i]
+            entry[bucket] = round((1 - os_) * inp + os_ * out[bucket][i], 4)
+            entry[bucket + "_raw"] = {"hit": hit[bucket][i], "miss": miss[bucket][i], "out": out[bucket][i]}
+        res[nm] = entry
+    return res, url
+
+
+def pricing_sync(force=False, silent=False):
+    pcfg = CFG.get("pricing") or {}
+    try:
+        costs, url = _fetch_deepseek_prices()
+    except Exception as e:  # noqa: BLE001
+        print("pricing fetch err", e, flush=True)
+        return "⚠️ 官方价格获取失败：" + str(e)[:100]
+    margin = float(pcfg.get("target_margin", 0.55))
+    mults = CFG["relay"].setdefault("model_mult", {})
+    applied = {}
+    old_state = None
+    with db() as c:
+        r = c.execute("SELECT v FROM price_state WHERE k='deepseek'").fetchone()
+        if r:
+            try:
+                old_state = json.loads(r["v"])
+            except Exception:  # noqa: BLE001
+                old_state = None
+    changed = []
+    for nm in ("deepseek-flash", "deepseek-v4-pro"):
+        cost_peak = costs[nm]["peak"]
+        needed = cost_peak / ((1 - margin) * PRICE_BASE_PER_M) if cost_peak > 0 else 1.0
+        needed = max(1.0, math.ceil(needed * 10) / 10.0)
+        cur = float(mults.get(nm, 1.0))
+        if abs(needed - cur) >= 0.05:
+            mults[nm] = needed
+            changed.append(f"{nm} ×{cur:g}→×{needed:g}")
+        applied[nm] = {"mult": mults.get(nm, 1.0), "cost_peak": cost_peak, "cost_off": costs[nm]["off"],
+                       "price_per_m_peak": round(PRICE_BASE_PER_M * float(mults.get(nm, 1.0)), 2),
+                       "margin_peak": round(1 - cost_peak / (PRICE_BASE_PER_M * float(mults.get(nm, 1.0))), 2)}
+    state = {"at": datetime.now().isoformat(), "url": url, "costs": costs, "applied": applied}
+    with DB_LOCK, db() as c:
+        c.execute("INSERT INTO price_state(k,v,at) VALUES('deepseek',?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v, at=excluded.at",
+                  (json.dumps(state, ensure_ascii=False), time.time()))
+        c.commit()
+    if changed and (pcfg.get("auto", True) or force):
+        _save_config()
+        if not silent:
+            _notify_admin("官方比价自动调价：" + "；".join(changed))
+    lines = ["💲 DeepSeek 官方比价（官方页即时抓取）"]
+    for nm, a in applied.items():
+        lines.append(f"· {nm}：官方混合成本 峰¥{a['cost_peak']}/M 谷¥{a['cost_off']}/M → 我们 ×{a['mult']:g} ≈ ¥{a['price_per_m_peak']}/M，峰时毛利 {int(a['margin_peak']*100)}%")
+    lines.append("调整：" + ("；".join(changed) if changed else "无需调整"))
+    return "\n".join(lines)
+
+
 def relay_status():
     relay = CFG["relay"]
     url = relay["base_url"].rstrip("/") + "/models"
@@ -2133,11 +2238,13 @@ def handle_chat(msg, uid, chat_id, text, media=None):
     msgs[0] = dict(msgs[0])
     msgs[0]["content"] = msgs[0]["content"] + final_rule
     try:
+        actual_models = set()
         for rnd in range((tool_rounds + 1) if use_tools else 1):
             allow_tools = use_tools and rnd < tool_rounds
             data = relay_chat(model, msgs, max_tokens=speed.get("max_tokens"), temperature=speed.get("temperature"),
                               tools=allowed_tools if allow_tools else None,
                               thinking=speed.get("thinking"), reasoning_effort=speed.get("reasoning_effort"))
+            actual_models.add(str(data.get("model") or ""))
             usage = data.get("usage") or {}
             total += int(usage.get("total_tokens") or 0)
             pt += int(usage.get("prompt_tokens") or 0)
@@ -2163,6 +2270,7 @@ def handle_chat(msg, uid, chat_id, text, media=None):
             msgs.append({"role": "user", "content": "请基于以上工具结果直接给出最终回答，不要再调用工具。"})
             data = relay_chat(model, msgs, max_tokens=speed.get("max_tokens"), temperature=speed.get("temperature"),
                               thinking=speed.get("thinking"), reasoning_effort=speed.get("reasoning_effort"))
+            actual_models.add(str(data.get("model") or ""))
             usage = data.get("usage") or {}
             total += int(usage.get("total_tokens") or 0)
             pt += int(usage.get("prompt_tokens") or 0)
@@ -2203,6 +2311,16 @@ def handle_chat(msg, uid, chat_id, text, media=None):
         total = max(1, (len(text) + len(content)) // 2)
     lmult = float((CFG.get("level_mult") or {}).get(lv, 1.0))
     smult = float(speed.get("mult", 1.0))
+    # 若实际由更贵模型兜底（如 Agnes 失败回退 DeepSeek），按更贵的倍率收费，避免白亏
+    try:
+        for am in (actual_models or set()):
+            al = am.lower()
+            if "deepseek" in al:
+                key_m = "deepseek-v4-pro" if "v4-pro" in al or "v4pro" in al else ("deepseek-flash" if "flash" in al else "")
+                if key_m:
+                    mult = max(mult, float((CFG["relay"].get("model_mult") or {}).get(key_m, 1.0)))
+    except Exception:  # noqa: BLE001
+        pass
     cost = max(1, int(total * mult * lmult * smult))
     covered = 0
     if not is_admin(uid):
@@ -2710,6 +2828,9 @@ def handle_admin(msg, uid, chat_id, text):
             send(chat_id, f"已拒绝订单 {o['ref']}")
             try: send(o["uid"], f"❌ 订单 {o['ref']} 未通过确认，如已付款请联系管理员。")
             except Exception: pass
+        return True
+    if cmd == "/pricing":
+        send(chat_id, pricing_sync(force=True))
         return True
     if cmd == "/ops":
         send(chat_id, ops_report())
@@ -4207,6 +4328,7 @@ def main():
     print("vesper_ai_bot v2 started", time.strftime("%F %T"), "pid", os.getpid(), flush=True)
     offset = 0
     last_ok = last_inv = last_exp = 0.0
+    last_price = 0.0
     while True:
         try:
             try:
@@ -4224,6 +4346,9 @@ def main():
                 poll_okpay_orders(); last_ok = _now
             if _now - last_inv > 30:
                 process_invite_rewards(); last_inv = _now
+            if _now - last_price > max(1.0, float((CFG.get("pricing") or {}).get("check_hours", 6))) * 3600:
+                last_price = _now
+                threading.Thread(target=pricing_sync, args=(False, False), daemon=True).start()
             res = call("getUpdates", {"offset": offset, "timeout": 25}, timeout=40)
             for upd in res.get("result", []):
                 offset = upd["update_id"] + 1

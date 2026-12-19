@@ -722,3 +722,8 @@ DeepSeek 原生 function calling 工具环（最多 2 轮工具 + 1 轮总结，
 - 首充加赠 20% 加上限 **500 万 token**（配置 `first_topup`），避免 588 元大包首充后毛利被吃光。
 - 白嫖全站日上限 2000 万 → **800 万 token**（折算最坏成本约 ¥34/天封顶）。
 - 其余：生图/P图/视频/语音免费额度均为 Agnes 或低价接口；图片/P图/视频超额收费为纯毛利；邀请奖励受终身 100 万上限约束；OKPay 费率 0%；无 Stars 抽成。
+
+## 五十六、v51：官方比价自动调价 + 兜底计费 + 插件安全检查
+- `/pricing`（管理员）：实时抓取 DeepSeek 官方定价页，按混合假设（缓存命中 70%、输出占比 30%）折算每模型峰/谷成本，自动算倍率并写回 `relay.model_mult`（目标毛利 55%）。实测：flash ×1 峰毛利 56%；v4-pro ×4→×3.4（官方峰成本 ¥10.14/M）峰毛利 55%。主循环每 6 小时后台自动跑一次；调价会通知管理员。
+- 兜底计费修复：agnes-* 失败回退 DeepSeek、或 DeepSeek 主模型回退时，按响应 `model` 字段取「实际模型倍率 vs 选中模型倍率」的较大值计费（实测 agnes 选 ×0.8 但上游回 deepseek-v4-pro → 按 ×3.4 扣 3400/1000 token）；`relay.fallback` 改为更便宜的 `deepseek-flash`。
+- 插件安全检查：本地插件 dsh-vesper / dsh-armor-off 无外联可疑域名；ds-bot 无后门但含官方遥测（telemetry.dsbot.app，发送脱敏诊断，可 `telemetry:false` 关闭）；dsh-image-gen 内含 chatgpt-sub / google-sub 订阅适配（走 Google 非公开端点、存 access/refresh token，属功能非后门）；@xrn1997/dsh-session-delete 正常；无 postinstall 可疑脚本，未发现读取 .env/ssh/钱包并发往外网的行为。
