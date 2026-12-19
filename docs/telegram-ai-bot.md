@@ -625,3 +625,9 @@ DeepSeek 原生 function calling 工具环（最多 2 轮工具 + 1 轮总结，
 
 ## 四十三、v38：Agnes key 池扩到 8 个
 - `api_keys` 共 8 个 key，全部实测 chat（agnes-3.0-flash）200 可用；文本/生图/P图/视频/图生视频统一走 `_agnes_call()` 轮询 + 失败自动换 key。
+
+## 四十四、v39：Agnes key 池扩到 10 个 + key 用量统计
+- `api_keys` 现为 **10 个 key**（新增 2 个均实测 chat 200 正常）。
+- 新增 `key_stats` 表（k=key 尾 6 位、calls/oks/fails/last_at/kinds）；`_agnes_call(kind=…)` 每次调用记录成功/失败与类型（chat / image / edit / video）。
+- 管理员命令 `/keystats`：显示池内 key 数量与每个 key 的调用次数、成功/失败、类型分布、最后使用时间（key 脱敏只显示尾号）。
+- 实测：写入统计后 `/keystats` 输出正常（`…111111 调用 2（成功 2 / 失败 0） chat:1 image:1`）。

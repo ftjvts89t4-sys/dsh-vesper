@@ -133,6 +133,10 @@ def init_db():
             CREATE TABLE IF NOT EXISTS payment_charges(
                 charge_id TEXT PRIMARY KEY, order_id INTEGER, at TEXT
             );
+            CREATE TABLE IF NOT EXISTS key_stats(
+                k TEXT PRIMARY KEY, calls INTEGER DEFAULT 0, oks INTEGER DEFAULT 0, fails INTEGER DEFAULT 0,
+                last_at REAL DEFAULT 0, kinds TEXT
+            );
             CREATE TABLE IF NOT EXISTS files(
                 id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER, kind TEXT, name TEXT,
                 file_id TEXT, prompt TEXT, at TEXT
@@ -1350,7 +1354,7 @@ def _agnes_chat(model, messages, max_tokens=None, temperature=None):
         payload["max_tokens"] = int(max_tokens)
     if temperature is not None:
         payload["temperature"] = float(temperature)
-    d = _agnes_call("/chat/completions", payload, timeout=150)
+    d = _agnes_call("/chat/completions", payload, timeout=150, kind="chat")
     ch = (d.get("choices") or [{}])[0]
     msg = ch.get("message") or {}
     usage = d.get("usage") or {}
@@ -2623,6 +2627,9 @@ def handle_admin(msg, uid, chat_id, text):
             try: send(o["uid"], f"❌ 订单 {o['ref']} 未通过确认，如已付款请联系管理员。")
             except Exception: pass
         return True
+    if cmd == "/keystats":
+        send(chat_id, key_stats_text())
+        return True
     if cmd == "/report":
         today = today_str()
         with db() as c:
@@ -3124,8 +3131,33 @@ def _agnes_keys():
     return out
 
 
-def _agnes_call(path, body=None, timeout=90, method=None):
-    """Agnes 请求，带多 key 轮换与失败自动切换。path 可为 /xxx 或完整 URL。"""
+def key_stat_add(key, ok, kind="api"):
+    try:
+        now = time.time()
+        tag = key[-6:]
+        with DB_LOCK, db() as c:
+            row = c.execute("SELECT * FROM key_stats WHERE k=?", (tag,)).fetchone()
+            if row:
+                kinds = {}
+                try:
+                    kinds = json.loads(row["kinds"] or "{}")
+                except Exception:  # noqa: BLE001
+                    kinds = {}
+                if ok:
+                    kinds[kind] = int(kinds.get(kind, 0)) + 1
+                c.execute("UPDATE key_stats SET calls=calls+1, oks=oks+?, fails=fails+?, last_at=?, kinds=? WHERE k=?",
+                          (1 if ok else 0, 0 if ok else 1, now, json.dumps(kinds, ensure_ascii=False), tag))
+            else:
+                kinds = {kind: 1} if ok else {}
+                c.execute("INSERT INTO key_stats(k,calls,oks,fails,last_at,kinds) VALUES(?,?,?,?,?,?)",
+                          (tag, 1, 1 if ok else 0, 0 if ok else 1, now, json.dumps(kinds, ensure_ascii=False)))
+            c.commit()
+    except Exception as e:  # noqa: BLE001
+        print("key_stat_add err", e, flush=True)
+
+
+def _agnes_call(path, body=None, timeout=90, method=None, kind="api"):
+    """Agnes 请求，带多 key 轮换与失败自动切换；记录每个 key 统计。"""
     keys = _agnes_keys()
     if not keys:
         raise RuntimeError("agnes_unconfigured")
@@ -3146,6 +3178,7 @@ def _agnes_call(path, body=None, timeout=90, method=None):
             with _make_opener().open(req, timeout=timeout) as r:
                 d = json.loads(r.read().decode("utf-8", "ignore"))
             _AGNES_RR[0] = (start + i) % n
+            key_stat_add(k, True, kind)
             return d
         except urllib.error.HTTPError as e:
             bt = ""
@@ -3154,14 +3187,34 @@ def _agnes_call(path, body=None, timeout=90, method=None):
             except Exception:  # noqa: BLE001
                 pass
             last = (e.code, bt[:200])
+            key_stat_add(k, False, kind)
             if e.code in (401, 402, 403, 429, 500, 502, 503, 504) or "queue" in bt.lower() or "unavailable" in bt.lower():
                 print("agnes key fail", e.code, bt[:80], flush=True)
                 continue
             raise RuntimeError("agnes %s %s" % (e.code, bt[:140]))
         except Exception as e:  # noqa: BLE001
+            key_stat_add(k, False, kind)
             last = (0, str(e)[:160])
             continue
     raise RuntimeError("agnes_busy " + str(last)[:160])
+
+
+def key_stats_text():
+    with db() as c:
+        rows = c.execute("SELECT * FROM key_stats ORDER BY calls DESC").fetchall()
+    total = len(_agnes_keys())
+    if not rows:
+        return f"📊 Agnes key 统计（池内 {total} 个）\n暂无调用记录。"
+    lines = [f"📊 Agnes key 统计（池内 {total} 个）"]
+    for r in rows:
+        try:
+            kinds = json.loads(r["kinds"] or "{}")
+        except Exception:  # noqa: BLE001
+            kinds = {}
+        kd = " ".join(f"{k}:{v}" for k, v in kinds.items()) or "-"
+        t = datetime.fromtimestamp(float(r["last_at"] or 0)).strftime("%m-%d %H:%M")
+        lines.append(f"· …{r['k']} 调用 {r['calls']}（成功 {r['oks']} / 失败 {r['fails']}） {kd} · {t}")
+    return "\n".join(lines[:16])
 
 
 def _agnes_size(w, h):
@@ -3187,7 +3240,7 @@ def _agnes_image_gen(prompt, w=None, h=None):
     for m in models:
         try:
             body = {"model": m, "prompt": prompt[:1500], "size": size, "n": 1}
-            d = _agnes_call("/images/generations", body, timeout=150)
+            d = _agnes_call("/images/generations", body, timeout=150, kind="image")
             it = ((d or {}).get("data") or [{}])[0]
             if it.get("b64_json"):
                 return base64.b64decode(it["b64_json"])
@@ -3234,7 +3287,7 @@ def _agnes_image_edit(img_bytes, prompt, mime="image/jpeg"):
         mid, url, pkey = _media_upload(img_bytes, mime)
         acfg = (CFG.get("image") or {}).get("agnes") or {}
         body = {"model": acfg.get("model") or "agnes-image-2.1-flash", "prompt": prompt[:1500], "size": "1024x1024", "n": 1, "image": url}
-        d = _agnes_call("/images/generations", body, timeout=180)
+        d = _agnes_call("/images/generations", body, timeout=180, kind="edit")
         it = ((d or {}).get("data") or [{}])[0]
         if it.get("b64_json"):
             return base64.b64decode(it["b64_json"])
@@ -3400,7 +3453,7 @@ def _video_agnes(prompt, seconds=5, image_bytes=None, mime="image/jpeg"):
         payload["mode"] = "text"
     try:
         try:
-            d = _agnes_call("/videos", payload, timeout=60)
+            d = _agnes_call("/videos", payload, timeout=60, kind="video")
         except RuntimeError as e:
             if "queue" in str(e).lower() or "agnes_busy" in str(e):
                 raise RuntimeError("BUSY:30")
@@ -3414,7 +3467,7 @@ def _video_agnes(prompt, seconds=5, image_bytes=None, mime="image/jpeg"):
         while time.time() < deadline:
             url2 = f"{hub}/agnesapi?video_id={video_id}" if video_id else f"{base}/videos/{task_id}"
             try:
-                st = _agnes_call(url2, None, timeout=60)
+                st = _agnes_call(url2, None, timeout=60, kind="video")
             except Exception as e:  # noqa: BLE001
                 print("agnes poll err", str(e)[:80], flush=True)
                 time.sleep(5); continue
