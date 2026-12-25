@@ -689,6 +689,15 @@ def notify_owner_error(kind, err):
             pass
 
 
+def _is_transient_err(err):
+    s = (type(err).__name__ + " " + str(err)).lower()
+    keys = ("timeout", "timed out", "ssl", "eof", "connection reset", "connection aborted",
+            "remote end closed", "remotedisconnected", "broken pipe", "network is unreachable",
+            "temporarily unavailable", "errno 54", "errno 104", "connectionerror", "urlopen error",
+            "getaddrinfo", "name or service not known", "wsarecv", "handshake")
+    return any(k in s for k in keys)
+
+
 def _notify_admin(text):
     try:
         for aid in (CFG.get("admin_ids") or [])[:1]:
@@ -4372,8 +4381,13 @@ def main():
                     handle_update(upd)
                 except Exception as e:  # noqa: BLE001
                     print("handle error", type(e).__name__, e, flush=True)
-                    notify_owner_error("handle", f"{type(e).__name__}: {e}")
+                    if not _is_transient_err(e):
+                        notify_owner_error("handle", f"{type(e).__name__}: {e}")
         except Exception as e:  # noqa: BLE001
+            if _is_transient_err(e):
+                print("poll transient", type(e).__name__, str(e)[:120], flush=True)
+                time.sleep(1)
+                continue
             print("poll error", e, flush=True)
             notify_owner_error("poll", f"{type(e).__name__}: {e}")
             time.sleep(3)

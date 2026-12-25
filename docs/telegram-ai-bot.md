@@ -744,3 +744,8 @@ DeepSeek 原生 function calling 工具环（最多 2 轮工具 + 1 轮总结，
 - 因此 DSH App 一启动机器人就在跑，不依赖聊天会话；App 被杀则随之停止，重新打开 App 即恢复。
 - 两个机器人均新增/保留单实例 pid 锁，防重复启动；异常仍会 Telegram 私聊通知；崩溃后 5 秒自动重启。
 - 当前进程：ai_bot pid 20014、vesper_bot pid 20015（后台任务，待插件随 DSH 重启接管）。
+
+## 六十、v55：轮询网络抖动不再轰炸管理员
+- 现象：手机网络切换/抖动时，getUpdates 长轮询抛 TimeoutError / SSL EOF / Connection reset，旧逻辑每 5 分钟私聊报一次「机器人异常（poll）」。
+- 修复：`_is_transient_err()` 识别超时/SSL/EOF/连接重置/DNS 等网络类异常，只打印日志、立即重试（sleep 1s），**不再通知管理员**；只有真正的程序错误才通知。vesper_bot 同理。
+- 实测：杀进程后插件守护 30 秒内自动重新拉起（pid 20008/20009），pending=0，回复正常。

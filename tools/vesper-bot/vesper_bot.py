@@ -295,7 +295,18 @@ def gh_sync_async(st, force=False):
 _ERR_TS = {}
 
 
+def _is_transient_err(err):
+    s = (type(err).__name__ + " " + str(err)).lower()
+    keys = ("timeout", "timed out", "ssl", "eof", "connection reset", "connection aborted",
+            "remote end closed", "remotedisconnected", "broken pipe", "network is unreachable",
+            "temporarily unavailable", "errno 54", "errno 104", "connectionerror", "urlopen error",
+            "getaddrinfo", "name or service not known", "wsarecv", "handshake")
+    return any(k in s for k in keys)
+
+
 def notify_owner_err(kind, err):
+    if kind == "poll" and _is_transient_err(err):
+        return
     now = time.time()
     if now - _ERR_TS.get(kind, 0) < 300:
         return
@@ -462,6 +473,10 @@ def main():
                     print("handle error", e, flush=True)
                     notify_owner_err("handle", e)
         except Exception as e:  # noqa: BLE001
+            if _is_transient_err(e):
+                print("poll transient", type(e).__name__, str(e)[:120], flush=True)
+                time.sleep(1)
+                continue
             print("poll error", e, flush=True)
             notify_owner_err("poll", e)
             time.sleep(3)
